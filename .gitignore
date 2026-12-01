@@ -29,3 +29,12 @@ data/raw/val2017/
 # Temporary files
 *.log
 *.tmp
+
+
+
+# Unused COCO annotations and downloaded archive
+data/raw/annotations/annotations/captions_train2017.json
+data/raw/annotations/annotations/instances_train2017.json
+data/raw/annotations/annotations/person_keypoints_train2017.json
+data/raw/annotations/annotations/person_keypoints_val2017.json
+data/raw/annotations_trainval2017.zip
