@@ -1,0 +1,5 @@
+corruption_type,total_examples,repair_attempts,exact_recoveries,mean_distance_before,mean_distance_after,exact_recovery_rate,repair_attempt_rate
+clean,3502,44,3458,0.0,0.0,0.9874357509994289,0.012564249000571102
+junk_insertion,375,375,31,5.544,1.9253333333333333,0.08266666666666667,1.0
+swap,750,8,0,10.325333333333333,10.325333333333333,0.0,0.010666666666666666
+truncation,375,375,375,4.565333333333333,0.0,1.0,1.0
