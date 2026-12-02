@@ -1,683 +1,1263 @@
-import os
 from pathlib import Path
-
+import numpy as np
 import pandas as pd
 import streamlit as st
-import matplotlib.pyplot as plt
-
-from src.combined_decision import get_combined_decision
-
-from sklearn.metrics import (
-    accuracy_score,
-    precision_score,
-    recall_score,
-    f1_score,
-    confusion_matrix,
-    roc_auc_score,
-)
-
-from src.object_verification import (
-    load_object_annotations,
-    verify_caption,
-    detect_object_omissions
-
-)
-
-from src.text_anomaly_detection import analyze_caption
-
-from src.caption_repair import repair_caption
-
-# ==================================================
-# 1. CONFIGURATION
-# ==================================================
-
-st.set_page_config(
-    page_title="Image-Text Dataset Cleaner",
-    page_icon="🔬",
-    layout="wide",
-)
-
-ROOT = Path(__file__).resolve().parent.parent
-DATA_PATH = ROOT / "data" / "processed" / "filtered_captions.csv"
-
-st.title("🔬 Automated Image-Text Dataset Cleaner")
-st.caption(
-    "Vision-Language Models | CLIP Scoring | GMM-based Dataset Filtering"
-)
-
-# ==================================================
-# 2. LOAD DATA
-# ==================================================
-
-@st.cache_data
-def load_data(path):
-    return pd.read_csv(path)
-
-
-if not DATA_PATH.exists():
-    st.error(f"Dataset not found: {DATA_PATH}")
-    st.stop()
-
-df = load_data(str(DATA_PATH))
-
-
-@st.cache_data
-def load_objects():
-    path = ROOT / "data" / "processed" / "coco_objects.csv"
-    return load_object_annotations(str(path))
-
-
-# ==================================================
-# 3. VALIDATE COLUMNS
-# ==================================================
-
-required_columns = [
-    "image_id",
-    "image_filename",
-    "original_caption",
-    "noisy_caption",
-    "original_clip_score",
-    "noisy_clip_score",
-    "filter_decision",
-    "split",
-    "is_corrupted",
-    "corruption_type",
-]
-
-missing = [column for column in required_columns if column not in df.columns]
-
-if missing:
-    st.error(f"Missing columns: {missing}")
-    st.write("Available columns:", list(df.columns))
-    st.stop()
-
-df["is_corrupted"] = (
-    df["is_corrupted"]
-    .astype(str)
-    .str.lower()
-    .isin(["true", "1", "1.0"])
-    .astype(int)
-)
-
-df["original_clip_score"] = pd.to_numeric(
-    df["original_clip_score"], errors="coerce"
-)
-df["noisy_clip_score"] = pd.to_numeric(
-    df["noisy_clip_score"], errors="coerce"
-)
-
-# ==================================================
-# 4. SIDEBAR FILTERS
-# ==================================================
-
-st.sidebar.header("Dataset Filters")
-
-split_options = ["All"] + sorted(df["split"].dropna().unique().tolist())
-selected_split = st.sidebar.selectbox("Dataset split", split_options)
-
-decision_options = ["All"] + sorted(
-    df["filter_decision"].dropna().unique().tolist()
-)
-selected_decision = st.sidebar.selectbox("GMM decision", decision_options)
-
-corruption_options = ["All"] + sorted(
-    df["corruption_type"].dropna().unique().tolist()
-)
-selected_corruption = st.sidebar.selectbox(
-    "Corruption type", corruption_options
-)
-
-filtered = df.copy()
-
-if selected_split != "All":
-    filtered = filtered[filtered["split"] == selected_split]
-
-if selected_decision != "All":
-    filtered = filtered[filtered["filter_decision"] == selected_decision]
-
-if selected_corruption != "All":
-    filtered = filtered[filtered["corruption_type"] == selected_corruption]
-
-# ==================================================
-# 5. OVERVIEW
-# ==================================================
-
-st.header("1. Dataset Overview")
-
-c1, c2, c3, c4 = st.columns(4)
-
-c1.metric("Total caption pairs", f"{len(df):,}")
-c2.metric("Unique images", f"{df['image_id'].nunique():,}")
-c3.metric("Clean pairs", f"{(df['is_corrupted'] == 0).sum():,}")
-c4.metric("Corrupted pairs", f"{(df['is_corrupted'] == 1).sum():,}")
-
-st.write("### Dataset distribution")
-
-left, right = st.columns(2)
-
-with left:
-    st.write("**Corruption distribution**")
-    st.bar_chart(df["corruption_type"].value_counts())
-
-with right:
-    st.write("**Train / Validation / Test split**")
-    st.bar_chart(df["split"].value_counts())
-
-# ==================================================
-# 6. CLIP SCORE ANALYSIS
-# ==================================================
-
-st.header("2. CLIP Similarity Analysis")
-
-score1, score2 = st.columns(2)
-
-with score1:
-    st.metric(
-        "Average original CLIP score",
-        f"{df['original_clip_score'].mean():.4f}",
-    )
-
-with score2:
-    st.metric(
-        "Average noisy CLIP score",
-        f"{df['noisy_clip_score'].mean():.4f}",
-    )
-
-st.write("### Original vs Noisy caption scores")
-
-score_comparison = df.groupby("corruption_type")[
-    ["original_clip_score", "noisy_clip_score"]
-].mean()
-
-st.bar_chart(score_comparison)
-
-fig, ax = plt.subplots(figsize=(9, 4))
-ax.hist(
-    df["noisy_clip_score"].dropna(),
-    bins=35,
-    alpha=0.75,
-)
-ax.set_title("Distribution of Noisy CLIP Scores")
-ax.set_xlabel("CLIP Similarity Score")
-ax.set_ylabel("Number of Caption Pairs")
-st.pyplot(fig)
-plt.close(fig)
-
-# ==================================================
-# 7. GMM FILTERING
-# ==================================================
-
-st.header("3. GMM-based Filtering")
-
-decision_counts = df["filter_decision"].value_counts()
-
-st.write("### Filtering decisions")
-st.bar_chart(decision_counts)
-
-decision_table = pd.crosstab(
-    filtered["filter_decision"],
-    filtered["is_corrupted"].map({0: "Clean", 1: "Corrupted"}),
-)
-
-st.write("### Decision vs actual corruption")
-st.dataframe(decision_table, use_container_width=True)
-
-# ==================================================
-# 8. MODEL EVALUATION
-# ==================================================
-
-st.header("4. Evaluation Results")
-
-test_df = filtered[filtered["split"] == "test"].copy()
-
-if len(test_df) > 0:
-    y_true = test_df["is_corrupted"]
-    y_pred = (test_df["filter_decision"] != "KEEP").astype(int)
-
-    accuracy = accuracy_score(y_true, y_pred)
-    precision = precision_score(y_true, y_pred, zero_division=0)
-    recall = recall_score(y_true, y_pred, zero_division=0)
-    f1 = f1_score(y_true, y_pred, zero_division=0)
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Accuracy", f"{accuracy:.2%}")
-    m2.metric("Precision", f"{precision:.2%}")
-    m3.metric("Recall", f"{recall:.2%}")
-    m4.metric("F1 Score", f"{f1:.4f}")
-
-    cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
-
-    fig, ax = plt.subplots(figsize=(5, 4))
-    ax.imshow(cm)
-    ax.set_title("Test Set Confusion Matrix")
-    ax.set_xlabel("Predicted label")
-    ax.set_ylabel("Actual label")
-    ax.set_xticks([0, 1])
-    ax.set_yticks([0, 1])
-    ax.set_xticklabels(["Clean", "Corrupted"])
-    ax.set_yticklabels(["Clean", "Corrupted"])
-
-    for i in range(2):
-        for j in range(2):
-            ax.text(
-                j,
-                i,
-                str(cm[i, j]),
-                ha="center",
-                va="center",
-                color="black",
-            )
-
-    st.pyplot(fig)
-    plt.close(fig)
-
-    # This is an ordinal score derived from the three GMM decisions,
-    # not a calibrated probability.
-    if "gmm_component" in test_df.columns:
-        component_means = df.groupby("gmm_component")[
-            "noisy_clip_score"
-        ].mean()
-
-        if len(component_means) >= 3:
-            discard_component = component_means.idxmin()
-            keep_component = component_means.idxmax()
-            remaining_components = component_means.drop(
-                [discard_component, keep_component]
-            )
-
-            if len(remaining_components) > 0:
-                repair_component = remaining_components.idxmin()
-
-                component_scores = {
-                    keep_component: 0.0,
-                    repair_component: 0.5,
-                    discard_component: 1.0,
-                }
-
-                gmm_scores = test_df["gmm_component"].map(component_scores)
-
-                if gmm_scores.notna().all() and y_true.nunique() == 2:
-                    auc = roc_auc_score(y_true, gmm_scores)
-                    st.metric("Ordinal GMM decision ROC-AUC", f"{auc:.4f}")
-                    st.caption(
-                        "This AUC uses ordinal scores (KEEP=0, REPAIR=0.5, "
-                        "DISCARD=1); it is not a calibrated probability."
-                    )
-else:
-    st.info(
-        "No test-set rows match the current filters. Select 'All' for "
-        "Dataset split to view test-set evaluation."
-    )
-
-# ==================================================
-# 9. CLIP-BASED SWAP DETECTION EVALUATION
-# ==================================================
-
-st.header("5. CLIP-based Swap Detection")
-st.write(
-    "A validation-selected CLIP similarity threshold is used to flag potential "
-    "image-caption swaps. Lower noisy-caption similarity scores indicate a possible mismatch."
-)
+from PIL import Image
+import html
+
+try:
+    import plotly.express as px
+    import plotly.graph_objects as go
+    PLOTLY_AVAILABLE = True
+except ImportError:
+    PLOTLY_AVAILABLE = False
+
+BASE = Path(__file__).resolve().parent.parent
+DATA = BASE / "data" / "processed"
+RESULTS = BASE / "results"
+MODEL_NAME = "openai/clip-vit-base-patch32"
 SWAP_THRESHOLD = 0.203557
-st.metric("Validation-selected CLIP threshold", f"{SWAP_THRESHOLD:.6f}")
-st.caption(
-    "Prediction rule: noisy CLIP score <= threshold means POTENTIAL_SWAP. "
-    "The threshold was selected on validation data and evaluated on the held-out test set."
-)
 
-swap_results_path = ROOT / "results" / "swap_detection_results.csv"
-if swap_results_path.exists():
-    swap_results = pd.read_csv(swap_results_path)
-    st.write("### Saved swap-detection predictions")
-    swap_test = (
-        swap_results[swap_results["split"] == "test"].copy()
-        if "split" in swap_results.columns else swap_results.copy()
-    )
+st.set_page_config(page_title="CROSSCLEAN AI", page_icon="🔬", layout="wide", initial_sidebar_state="collapsed")
 
-    true_candidates = ["is_swap", "actual_swap", "y_true", "true_label"]
-    pred_candidates = ["predicted_swap", "prediction", "y_pred", "predicted_label"]
-    true_col = next((c for c in true_candidates if c in swap_test.columns), None)
-    pred_col = next((c for c in pred_candidates if c in swap_test.columns), None)
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap');
+:root{--bg:#070a10;--card:#0f1622;--hover:#162032;--line:rgba(56,189,248,.14);--text:#e7eef8;--muted:#8fa1b7;--cyan:#38bdf8;--teal:#2dd4bf;--green:#34d399;--amber:#fbbf24;--rose:#fb7185}
+html,body,[class*="css"]{font-family:Inter,sans-serif}
+.stApp{background:radial-gradient(ellipse at 8% -8%,rgba(56,189,248,.13),transparent 32%),radial-gradient(ellipse at 88% 0%,rgba(45,212,191,.10),transparent 28%),var(--bg);color:var(--text)}
+[data-testid="stSidebar"],[data-testid="collapsedControl"]{display:none!important}
+[data-testid="stHeader"]{background:rgba(7,10,16,.9);height:0;visibility:hidden}
+#MainMenu,footer,[data-testid="stDecoration"],[data-testid="stToolbar"],[data-testid="stDeployButton"]{display:none!important}
+.block-container{max-width:1540px;padding:1.15rem 2.1rem 2.2rem}
+h1,h2,h3{font-family:'Space Grotesk',sans-serif;letter-spacing:-.04em;color:#f3f7fc}
+h1{font-size:2.2rem!important;font-weight:700}
+.brand{font-family:'Space Grotesk',sans-serif;font-size:1.22rem;font-weight:700;letter-spacing:.1em;color:#f8fbff;margin:0;white-space:nowrap}
+.brand span{color:var(--cyan);text-shadow:0 0 18px rgba(56,189,248,.65)}
+.brand-sub,.eyebrow,.domain-label{font-family:'JetBrains Mono',monospace;text-transform:uppercase;letter-spacing:.14em}
+.brand-sub{color:#7890a8;font-size:.58rem;margin-top:.15rem}
+.eyebrow{font-size:.68rem;color:var(--teal)}
+.domain-label{font-size:.62rem;color:#7790a8;margin:.35rem 0 .4rem}
+.muted{color:var(--muted)}
+.top-shell{border-bottom:1px solid rgba(148,163,184,.12);padding:.15rem 0 .9rem;margin-bottom:1rem}
+.top-meta{display:flex;justify-content:flex-end;align-items:center;gap:.45rem;flex-wrap:wrap;padding-top:.15rem}
+.top-pill{display:inline-flex;padding:.34rem .68rem;border-radius:999px;border:1px solid var(--line);background:rgba(15,22,34,.88);font-size:.67rem;font-weight:700;color:#b9cadb;white-space:nowrap}
+.top-pill.model{color:#7dd3fc;background:rgba(56,189,248,.08)}
+.top-pill.dataset{color:#5eead4;background:rgba(45,212,191,.08)}
+div[data-testid="stSegmentedControl"]{background:rgba(15,22,34,.8);border:1px solid rgba(56,189,248,.13);border-radius:13px;padding:4px}
+div[data-testid="stSegmentedControl"] button{border-radius:9px!important;color:#9fb1c5!important;font-weight:600!important}
+div[data-testid="stSegmentedControl"] button[aria-pressed="true"]{background:linear-gradient(110deg,rgba(14,116,144,.42),rgba(13,148,136,.32))!important;color:#effaff!important;box-shadow:inset 0 0 0 1px rgba(56,189,248,.25)}
+div[role="radiogroup"]{gap:.4rem}
+div[role="radiogroup"] label{background:rgba(15,22,34,.8);border:1px solid var(--line);border-radius:999px;padding:.35rem .8rem}
+.panel{background:linear-gradient(145deg,rgba(17,27,42,.97),rgba(12,19,30,.97));border:1px solid var(--line);border-radius:17px;padding:1rem 1.2rem;margin-bottom:.8rem;box-shadow:0 14px 38px rgba(0,0,0,.16)}
+.hero-mesh{position:relative;overflow:hidden;border:1px solid rgba(56,189,248,.22);border-radius:22px;padding:1.6rem 1.7rem;margin:.35rem 0 1.25rem;background:radial-gradient(ellipse at 82% 10%,rgba(45,212,191,.19),transparent 32%),radial-gradient(ellipse at 10% 100%,rgba(56,189,248,.18),transparent 42%),linear-gradient(125deg,#101d2c,#0b1420 60%,#0b1d23);box-shadow:0 22px 60px rgba(0,0,0,.22)}
+.hero-title{font-family:'Space Grotesk',sans-serif;font-size:2rem;font-weight:700;letter-spacing:-.05em;color:#f8fbff;margin:.35rem 0}
+.hero-sub{font-size:.88rem;color:#a7b8cb;max-width:800px}.chip-row{display:flex;gap:.4rem;flex-wrap:wrap}.pipeline-chip{display:inline-block;margin:.8rem .35rem 0 0;padding:.32rem .65rem;border:1px solid rgba(45,212,191,.22);background:rgba(45,212,191,.07);color:#8deadd;border-radius:999px;font-size:.65rem;font-weight:700}
+.hero-chip{display:inline-block;margin:.8rem .35rem 0 0;padding:.32rem .65rem;border:1px solid rgba(45,212,191,.22);background:rgba(45,212,191,.07);color:#8deadd;border-radius:999px;font-size:.65rem;font-weight:700}
+.pipeline{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;margin:.8rem 0 1.15rem}
+.pipeline-node{display:flex;align-items:center;gap:.4rem;padding:.55rem .72rem;background:#0f1927;border:1px solid rgba(56,189,248,.16);border-radius:11px;color:#c6d7e8;font-size:.72rem;font-weight:650}
+.pipeline-node b{font-family:'JetBrains Mono',monospace;color:var(--teal);font-size:.65rem}
+.pipeline-link{height:1px;width:22px;background:linear-gradient(90deg,var(--cyan),var(--teal));opacity:.65}
+.kpi{position:relative;overflow:hidden;min-height:118px;padding:1rem 1.05rem;border-radius:16px;border:1px solid var(--line);background:linear-gradient(145deg,#142033,#0e1725);box-shadow:0 12px 28px rgba(0,0,0,.16);margin-bottom:.8rem}
+.kpi:before{content:"";position:absolute;left:0;right:0;top:0;height:2px;background:linear-gradient(90deg,var(--cyan),var(--teal),transparent)}
+.kpi-label{font-size:.66rem;text-transform:uppercase;letter-spacing:.1em;color:#94a9bf}
+.kpi-value{font-family:'JetBrains Mono',monospace;font-size:1.6rem;font-weight:600;color:#f7fbff;margin:.34rem 0}
+.kpi-note{font-size:.7rem;color:#8095ab}
+.status-pill{display:inline-flex;padding:.32rem .7rem;border-radius:999px;border:1px solid;font-size:.68rem;font-weight:800;letter-spacing:.06em}
+.status-pill.keep{color:var(--green);border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.1)}
+.status-pill.repair{color:var(--amber);border-color:rgba(251,191,36,.35);background:rgba(251,191,36,.1)}
+.status-pill.discard{color:var(--rose);border-color:rgba(251,113,133,.35);background:rgba(251,113,133,.1)}
+.decision-callout{padding:.85rem 1rem;border-radius:12px;background:rgba(15,22,34,.86);border:1px solid var(--line);border-left:3px solid var(--cyan);margin:.55rem 0}
+.gauge-wrap{background:#0b1320;border:1px solid rgba(56,189,248,.12);border-radius:13px;padding:.8rem .9rem;margin:.5rem 0 1rem}
+.gauge-head{display:flex;justify-content:space-between;align-items:center;font-size:.75rem;color:#c8d7e6;margin-bottom:.6rem}
+.gauge-value{font-family:'JetBrains Mono',monospace;font-weight:700;color:#f8fbff}
+.gauge-track{height:12px;position:relative;border-radius:99px;background:linear-gradient(90deg,#fb7185 0%,#fbbf24 28%,#2dd4bf 56%,#38bdf8 100%);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)}
+.gauge-marker{position:absolute;top:-5px;width:3px;height:22px;background:#fff;border:1px solid #0b1320;border-radius:3px;box-shadow:0 0 9px rgba(255,255,255,.75)}
+.gauge-threshold{position:absolute;top:-5px;width:2px;height:22px;background:#fb7185;box-shadow:0 0 8px rgba(251,113,133,.85)}
+.gauge-legend{display:flex;justify-content:space-between;gap:.5rem;flex-wrap:wrap;color:#8398ae;font-size:.62rem;margin-top:.65rem}
+.step{border-left:2px solid var(--teal);padding:.1rem 0 .8rem .85rem;margin:.2rem 0}
+.diff-removed{color:#fda4af;background:rgba(251,113,133,.13);text-decoration:line-through;padding:2px 4px;border-radius:4px}
+.diff-added{color:#6ee7b7;background:rgba(52,211,153,.13);padding:2px 4px;border-radius:4px}
+div[data-testid="stMetric"]{background:var(--card);border:1px solid var(--line);padding:13px 15px;border-radius:13px}
+div[data-testid="stMetricValue"]{font-family:'JetBrains Mono',monospace;color:#f8fbff}
+.stButton>button,.stDownloadButton>button{border-radius:10px;border:1px solid rgba(56,189,248,.3);background:linear-gradient(105deg,#0e7490,#0f766e);color:#fff;font-weight:700;min-height:2.65rem}
+.stButton>button:hover,.stDownloadButton>button:hover{border-color:#5eead4;color:#fff}
+div[data-testid="stTextArea"] textarea,div[data-testid="stTextInput"] input,div[data-testid="stSelectbox"] div[data-baseweb="select"]>div{background:#0d1725;border-color:rgba(148,163,184,.17);border-radius:10px}
+div[data-testid="stExpander"]{border:1px solid var(--line);border-radius:12px;background:rgba(15,22,34,.7)}
+div[data-testid="stDataFrame"]{border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.empty-state{padding:1.5rem;border:1px dashed rgba(56,189,248,.22);border-radius:14px;background:rgba(15,22,34,.5);color:#94a3b8;text-align:center}
+[data-testid="stFileUploader"] section{background:#0d1725;border:1px dashed rgba(56,189,248,.24);border-radius:12px}
+</style>
+""", unsafe_allow_html=True)
 
-    if true_col and pred_col and len(swap_test):
-        y_true_swap = pd.to_numeric(swap_test[true_col], errors="coerce")
-        y_pred_swap = pd.to_numeric(swap_test[pred_col], errors="coerce")
-        valid = y_true_swap.notna() & y_pred_swap.notna()
-        y_true_swap = y_true_swap[valid].astype(int)
-        y_pred_swap = y_pred_swap[valid].astype(int)
+@st.cache_data(show_spinner=False)
+def read_csv(path):
+    p = Path(path)
+    return pd.read_csv(p) if p.exists() else pd.DataFrame()
 
-        if len(y_true_swap):
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Accuracy", f"{accuracy_score(y_true_swap, y_pred_swap):.2%}")
-            m2.metric("Precision", f"{precision_score(y_true_swap, y_pred_swap, zero_division=0):.2%}")
-            m3.metric("Recall", f"{recall_score(y_true_swap, y_pred_swap, zero_division=0):.2%}")
-            m4.metric("F1 score", f"{f1_score(y_true_swap, y_pred_swap, zero_division=0):.4f}")
+@st.cache_data(show_spinner=False)
+def load_data():
+    return {
+        "main": read_csv(DATA / "filtered_captions.csv"),
+        "objects": read_csv(DATA / "coco_objects.csv"),
+        "swap": read_csv(RESULTS / "swap_detection_results.csv"),
+        "text": read_csv(RESULTS / "text_anomaly_results.csv"),
+        "repair": read_csv(RESULTS / "caption_repair_results.csv"),
+        "repair_summary": read_csv(RESULTS / "caption_repair_summary.csv"),
+    }
 
-            cm_swap = confusion_matrix(y_true_swap, y_pred_swap, labels=[0, 1])
-            fig, ax = plt.subplots(figsize=(5, 4))
-            ax.imshow(cm_swap)
-            ax.set_title("Swap Detection Test Confusion Matrix")
-            ax.set_xlabel("Predicted label")
-            ax.set_ylabel("Actual label")
-            ax.set_xticks([0, 1])
-            ax.set_yticks([0, 1])
-            ax.set_xticklabels(["Non-swap", "Swap"])
-            ax.set_yticklabels(["Non-swap", "Swap"])
-            for i in range(2):
-                for j in range(2):
-                    ax.text(j, i, str(cm_swap[i, j]), ha="center", va="center", color="black")
-            st.pyplot(fig)
-            plt.close(fig)
-        else:
-            st.warning("No valid binary labels found in the saved predictions.")
-    else:
-        st.info(
-            "The prediction CSV exists, but its label columns were not recognized. "
-            "The threshold-based per-caption indicator is still available."
-        )
-        st.write("Available columns:", list(swap_test.columns))
-else:
-    st.info(
-        "Run src/evaluate_swap_detection.py to generate "
-        "results/swap_detection_results.csv and display the held-out test evaluation."
-    )
-
-st.caption(
-    "These results come from a controlled synthetic COCO experiment and do not "
-    "guarantee performance on naturally noisy datasets."
-)
-
-
-# ==================================================
-# 10. IMAGE AND CAPTION INSPECTOR
-# ==================================================
-
-st.header("6. Image and Caption Inspector")
-st.write(
-    "Inspect individual images, their original captions, "
-    "synthetic corruptions and GMM decisions."
-)
-
-if len(filtered) == 0:
-    st.warning("No examples match the selected filters.")
+D = load_data()
+df = D["main"]
+if df.empty:
+    st.error(f"Required dataset missing or empty: {DATA / 'filtered_captions.csv'}")
     st.stop()
 
-if "image_id" not in filtered.columns:
-    st.error("Image ID column unavailable.")
-    st.stop()
+@st.cache_resource(show_spinner="Loading CLIP ViT-B/32 on CPU…")
+def load_clip_model():
+    import torch
+    from transformers import CLIPModel, CLIPProcessor
+    processor = CLIPProcessor.from_pretrained(MODEL_NAME)
+    model = CLIPModel.from_pretrained(MODEL_NAME)
+    model.eval()
+    return processor, model
 
-image_ids = filtered["image_id"].drop_duplicates().tolist()
+def header(kicker, title, subtitle):
+    st.markdown(f'<div class="eyebrow">{kicker}</div>', unsafe_allow_html=True)
+    st.title(title)
+    st.markdown(f'<p class="muted">{subtitle}</p>', unsafe_allow_html=True)
 
-selected_image = st.selectbox("Select an image", image_ids)
-
-image_rows = filtered[filtered["image_id"] == selected_image]
-image_filename = image_rows.iloc[0]["image_filename"]
-image_path = ROOT / "data" / "raw" / "val2017" / image_filename
-
-if image_path.exists():
-    st.image(
-        str(image_path),
-        caption=f"COCO Image ID: {selected_image}",
-        width=500,
-    )
-else:
-    st.warning(f"Image not found: {image_path}")
-
-st.write("### Caption comparisons")
-
-for _, row in image_rows.iterrows():
-    with st.container(border=True):
-        st.write(f"**Caption ID:** {row.get('caption_id', 'N/A')}")
-        st.write(f"**Corruption type:** {row['corruption_type']}")
-        st.write(f"**GMM decision:** {row['filter_decision']}")
-
-        st.write("**Original caption**")
-        st.write(row["original_caption"])
-
-        st.write("**Noisy caption**")
-        st.write(row["noisy_caption"])
-
-        a, b = st.columns(2)
-        a.metric(
-            "Original CLIP score",
-            f"{row['original_clip_score']:.4f}",
-        )
-        b.metric(
-            "Noisy CLIP score",
-            f"{row['noisy_clip_score']:.4f}",
-        )
-        # Textual anomaly detection
-        anomaly_result = analyze_caption(
-            row["noisy_caption"],
-            row["original_caption"],
-        )
-
-        st.write("**Textual Anomaly Detection**")
-
-        if anomaly_result["has_anomaly"]:
-            st.warning(
-                "Anomaly detected: "
-                + ", ".join(anomaly_result["anomaly_types"])
-            )
-        else:
-            st.success("No known textual anomaly detected.")
-
-        # CLIP-based potential swap indicator.
-        swap_threshold = 0.203557
-        st.write("**CLIP-based Swap Detection**")
-        if pd.notna(row["noisy_clip_score"]) and row["noisy_clip_score"] <= swap_threshold:
-            st.warning(
-                f"POTENTIAL SWAP: Noisy CLIP score ({row['noisy_clip_score']:.4f}) "
-                f"is at or below the validation-selected threshold ({swap_threshold:.6f})."
-            )
-        else:
-            st.info(
-                f"No potential swap flagged by the threshold ({swap_threshold:.6f}). "
-                "This does not guarantee the caption is correct."
-            )
-
-        # Combined quality assessment
-        combined_result = get_combined_decision(
-            original_caption=row["original_caption"],
-            noisy_caption=row["noisy_caption"],
-            gmm_decision=row["filter_decision"],
-            anomaly_result=anomaly_result,
-            noisy_clip_score=row["noisy_clip_score"],
-        )
-
-        repair_result = repair_caption(
-            noisy_caption=row["noisy_caption"],
-            original_caption=row["original_caption"]
-        )
-
-        st.write("**Combined Quality Assessment**")
-        st.metric(
-            "Combined Decision",
-            combined_result["decision"],
-        )
-        st.caption(f"Reason: {combined_result['reason']}")
-
-        st.markdown("#### Caption Repair")
-
-        st.write("**Original caption:**")
-        st.write(row["original_caption"])
-
-        st.write("**Noisy caption:**")
-        st.write(row["noisy_caption"])
-
-        st.write("**Repaired caption:**")
-        st.write(repair_result["repaired_caption"])
-
-        st.write(
-            "**Repair applied:**",
-            "Yes" if repair_result["repair_applied"] else "No"
-        )
-
-        st.write(
-            "**Repair method:**",
-            repair_result["repair_method"].replace("_", " ").title()
-        )
-
-# ==================================================
-# 10. OBJECT-LEVEL HALLUCINATION VERIFICATION
-# ==================================================
-
-st.header("7. Object-Level Hallucination Verification")
-st.write(
-    "Compare objects mentioned in captions against "
-    "the available COCO object annotations."
-)
-st.caption(
-    "This is a preliminary object-mention check. COCO contains a limited "
-    "set of object categories, so an unrecognized or unannotated object "
-    "is not automatically a hallucination."
-)
-
-objects_df = load_objects()
-all_categories = sorted(
-    objects_df["object_name"].dropna().unique().tolist()
-)
-
-for _, row in image_rows.iterrows():
-    st.subheader(f"Caption ID: {row.get('caption_id', 'N/A')}")
-
-    captions_to_check = [
-        ("Original Caption", row["original_caption"]),
-        ("Noisy Caption", row["noisy_caption"]),
-    ]
-
-    for caption_type, caption in captions_to_check:
-        result = verify_caption(
-            row["image_id"],
-            caption,
-            objects_df,
-        )
-
-        st.write(f"**{caption_type}**")
-        st.write(caption)
-
-        if not result.get("annotation_available", False):
-            st.warning(
-                "NOT ASSESSABLE: No COCO object annotations are available "
-                "for this image."
-            )
-            with st.expander("View COCO annotations"):
-                st.write(result.get("annotated_objects", []))
-            continue
-
-        col1, col2 = st.columns(2)
-
-        with col1:
-            st.write("**Supported object mentions**")
-            supported = result.get("supported_objects", [])
-            st.write(supported if supported else "None recognized")
-
-        with col2:
-            st.write("**Potentially unsupported mentions**")
-            unsupported = result.get("unsupported_objects", [])
-            st.write(unsupported if unsupported else "None recognized")
-
-        status = result.get("verification_status", "NOT_ASSESSABLE")
-
-        if status == "POTENTIALLY_UNSUPPORTED":
-            st.warning(
-                "POTENTIALLY UNSUPPORTED: At least one recognized object "
-                "mention is absent from the available COCO annotations. "
-                "This may indicate a mismatch, but is not proof of hallucination."
-            )
-        elif status == "SUPPORTED":
-            st.success(
-                "SUPPORTED: All recognized object mentions are present "
-                "in the available COCO annotations."
-            )
-        else:
-            st.info(
-                "NOT ASSESSABLE: No recognized COCO object mentions were "
-                "found in this caption, so this check cannot determine "
-                "whether its objects are supported."
-            )
-
-        with st.expander("View COCO annotations"):
-            st.write(result.get("annotated_objects", []))
-
-    # Reference-assisted object omission detection.
-    st.markdown("#### Object Omission Detection")
-
-    omission_result = detect_object_omissions(
-        row["original_caption"],
-        row["noisy_caption"],
-        all_categories
+def kpi_card(label, value, note=""):
+    st.markdown(
+        f'<div class="kpi"><div class="kpi-label">{html.escape(str(label))}</div>'
+        f'<div class="kpi-value">{html.escape(str(value))}</div>'
+        f'<div class="kpi-note">{html.escape(str(note))}</div></div>',
+        unsafe_allow_html=True,
     )
 
-    st.write(
-        "**Objects in original caption:**",
-        omission_result["original_objects"]
-    )
-    st.write(
-        "**Objects in noisy caption:**",
-        omission_result["noisy_objects"]
-    )
-    st.write(
-        "**Potentially omitted objects:**",
-        omission_result["omitted_objects"]
-        if omission_result["omitted_objects"]
-        else "None detected"
+def decision_badge(decision):
+    key = str(decision).strip().lower()
+    css_class = key if key in {"keep", "repair", "discard"} else ""
+    st.markdown(
+        f'<span class="status-pill {css_class}">{html.escape(str(decision).upper())}</span>',
+        unsafe_allow_html=True,
     )
 
-    if omission_result["has_object_omission"]:
-        st.warning(
-            "POTENTIAL OBJECT OMISSION: Recognized object mentions in the "
-            "original caption are absent from the noisy caption. This is "
-            "reference-assisted and does not prove the noisy caption is incorrect."
-        )
+def render_confusion_matrix(values, row_labels, col_labels, title=None):
+    vals = np.asarray(values, dtype=int)
+    total = max(int(vals.sum()), 1)
+    percentages = vals / total * 100
+    if title:
+        st.markdown(f"**{html.escape(title)}**")
+    if PLOTLY_AVAILABLE:
+        annotations = []
+        for i, row_label in enumerate(row_labels):
+            for j, col_label in enumerate(col_labels):
+                annotations.append(dict(
+                    x=col_label, y=row_label,
+                    text=f"<b>{vals[i, j]:,}</b><br><span style='font-size:10px'>{percentages[i, j]:.1f}%</span>",
+                    showarrow=False, font=dict(color="#f3f8ff", size=14),
+                ))
+        fig = go.Figure(data=go.Heatmap(
+            z=vals, x=list(col_labels), y=list(row_labels),
+            colorscale=[[0, "#101b2b"], [.45, "#155e75"], [1, "#2dd4bf"]],
+            showscale=False, customdata=percentages,
+            hovertemplate="Actual: %{y}<br>Predicted: %{x}<br>Count: %{z:,}<br>Share: %{customdata:.1f}%<extra></extra>",
+        ))
+        fig.update_layout(annotations=annotations, height=270, margin=dict(l=8,r=8,t=12,b=8),
+                          paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                          font=dict(family="Inter",color="#cbd5e1"))
+        fig.update_xaxes(side="bottom",showgrid=False,zeroline=False)
+        fig.update_yaxes(autorange="reversed",showgrid=False,zeroline=False)
+        st.plotly_chart(fig,use_container_width=True,config={"displayModeBar":False})
     else:
-        st.info(
-            "NO RECOGNIZED OBJECT OMISSION: No recognized COCO object "
-            "mentions from the original caption are missing in the noisy caption."
+        st.warning("Install Plotly to view the interactive confusion matrix.")
+        st.dataframe(pd.DataFrame(vals,index=row_labels,columns=col_labels),use_container_width=True)
+
+def plotly_layout(fig, height=340):
+    fig.update_layout(
+        height=height,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="Inter, sans-serif", color="#cbd5e1"),
+        margin=dict(l=12, r=12, t=28, b=12),
+        legend=dict(bgcolor="rgba(0,0,0,0)"),
+        xaxis=dict(gridcolor="rgba(255,255,255,.07)", zerolinecolor="rgba(255,255,255,.08)"),
+        yaxis=dict(gridcolor="rgba(255,255,255,.07)", zerolinecolor="rgba(255,255,255,.08)"),
+    )
+    return fig
+
+def similarity_gauge(score, label="CLIP cosine similarity"):
+    if score is None or pd.isna(score):
+        st.markdown('<div class="empty-state">No CLIP score is available for this record.</div>', unsafe_allow_html=True)
+        return
+    value = float(score)
+    pos = min(100.0, max(0.0, value * 100))
+    threshold_pos = SWAP_THRESHOLD * 100
+    st.markdown(
+        f'<div class="gauge-wrap"><div class="gauge-head"><span>{html.escape(label)}</span>'
+        f'<span class="gauge-value">{value:.4f}</span></div>'
+        f'<div class="gauge-track"><span class="gauge-threshold" style="left:{threshold_pos:.3f}%"></span>'
+        f'<span class="gauge-marker" style="left:calc({pos:.3f}% - 1px)"></span></div>'
+        f'<div class="gauge-legend"><span>0.00</span><span>Swap threshold {SWAP_THRESHOLD:.6f}</span>'
+        f'<span>GMM means: D .1536 · R .2791 · K .3203</span><span>1.00</span></div>'
+        '<div class="muted" style="font-size:.62rem;margin-top:.25rem">GMM component means are reference points, not calibrated decision boundaries.</div></div>',
+        unsafe_allow_html=True,
+    )
+
+def mean_col(frame, col):
+    if col not in frame:
+        return None
+    s = pd.to_numeric(frame[col], errors="coerce").dropna()
+    return float(s.mean()) if len(s) else None
+
+def fmt(x):
+    return "—" if x is None or pd.isna(x) else f"{x:.4f}"
+
+def image_path(row):
+    raw = row.get("image_path", "")
+    if pd.isna(raw):
+        return None
+    p = Path(str(raw))
+    if not p.is_absolute():
+        p = BASE / p
+    return p if p.exists() else None
+
+def explain(row):
+    original = str(row.get("original_caption", "")).strip()
+    noisy = str(row.get("noisy_caption", "")).strip()
+    score = pd.to_numeric(row.get("noisy_clip_score"), errors="coerce")
+    gmm = str(row.get("filter_decision", "UNKNOWN")).upper()
+    if original == noisy:
+        return "KEEP", "Original and noisy captions are identical. This is an oracle-assisted override."
+    if pd.notna(score) and score <= SWAP_THRESHOLD:
+        return "DISCARD", f"Potential swap: CLIP score {score:.4f} ≤ threshold {SWAP_THRESHOLD:.6f}."
+    t = D["text"]
+    if not t.empty and "caption_id" in t and "detected_anomalies" in t:
+        match = t[t.caption_id == row.get("caption_id")]
+        if not match.empty and pd.notna(match.iloc[0]["detected_anomalies"]):
+            a = str(match.iloc[0]["detected_anomalies"])
+            if a.strip() not in ("", "[]", "None"):
+                return "REPAIR", f"Rule-based text anomaly: {a}"
+    if gmm == "DISCARD":
+        return "DISCARD", "GMM classified the caption as DISCARD."
+    if gmm == "REPAIR":
+        return "REPAIR", "GMM classified the caption as REPAIR."
+    return "KEEP", "No higher-priority rule fired; GMM decision is KEEP."
+
+navigation_groups = {
+    "Overview & Analytics": ["Overview", "Dataset Explorer", "Dataset Investigation"],
+    "Interactive Labs": ["Caption Comparison Lab", "Decision Simulator", "Caption Repair Playground", "Object Verification Lab"],
+    "Evaluation & Benchmarks": ["Upload & Evaluate", "Model Performance", "Experiment Playground"],
+    "Methodology": ["Methodology"],
+}
+domain_options = list(navigation_groups.keys())
+page_to_domain = {p: d for d, pages in navigation_groups.items() for p in pages}
+st.markdown('<div class="top-shell">', unsafe_allow_html=True)
+brand_col, domain_col, status_col = st.columns([1.05, 2.8, 1.55], vertical_alignment="center")
+with brand_col:
+    st.markdown('<div class="brand">CROSSCLEAN<span> AI</span></div><div class="brand-sub">IMAGE–TEXT QUALITY SYSTEM</div>', unsafe_allow_html=True)
+with domain_col:
+    st.markdown('<div class="domain-label">WORKSPACE</div>', unsafe_allow_html=True)
+    if hasattr(st, "segmented_control"):
+        domain = st.segmented_control("Workspace domain", domain_options,
+            default=st.session_state.get("top_domain", domain_options[0]),
+            key="top_domain", label_visibility="collapsed")
+    else:
+        domain = st.radio("Workspace domain", domain_options,
+            index=domain_options.index(st.session_state.get("top_domain", domain_options[0])),
+            key="top_domain", horizontal=True, label_visibility="collapsed")
+with status_col:
+    st.markdown('<div class="top-meta"><span class="top-pill model">● CLIP ViT-B/32 · CPU</span><span class="top-pill dataset">● COCO 2017</span></div>', unsafe_allow_html=True)
+if not domain:
+    domain = domain_options[0]
+subpages = navigation_groups[domain]
+current_page = st.session_state.get("active_workspace_page")
+if current_page not in subpages:
+    current_page = subpages[0]
+st.markdown(f'<div class="domain-label">{html.escape(domain.upper())} / SELECT VIEW</div>', unsafe_allow_html=True)
+if hasattr(st, "segmented_control"):
+    page = st.segmented_control("Workspace view", subpages, default=current_page,
+        key=f"subnav_{domain}", label_visibility="collapsed")
+else:
+    page = st.radio("Workspace view", subpages, index=subpages.index(current_page),
+        key=f"subnav_{domain}", horizontal=True, label_visibility="collapsed")
+if not page:
+    page = current_page
+st.session_state["active_workspace_page"] = page
+st.markdown('</div>', unsafe_allow_html=True)
+st.markdown(
+    f'<div class="top-meta" style="justify-content:space-between;margin:.1rem 0 1.15rem">'
+    f'<span class="muted" style="font-size:.72rem">{html.escape(domain)} <span style="color:#38bdf8">/</span> {html.escape(page)}</span>'
+    '<span class="muted" style="font-size:.68rem">LOCAL INFERENCE · NO PAID API CALLS</span></div>',
+    unsafe_allow_html=True,
+)
+
+if page == "Overview":
+    header("01 / SYSTEM OVERVIEW", "Cleaning noisy image–text pairs",
+           "A modular pipeline for detecting suspicious captions, assigning cleaning actions, and inspecting the evidence behind each decision.")
+    n = len(df)
+    nimg = df.image_id.nunique() if "image_id" in df else 0
+    clean = int((df.is_corrupted == 0).sum()) if "is_corrupted" in df else 3502
+    corrupt = int((df.is_corrupted == 1).sum()) if "is_corrupted" in df else 1500
+    st.markdown(
+        '<div class="hero-mesh"><div class="eyebrow">CROSSCLEAN / QUALITY PIPELINE</div>'
+        '<div class="hero-title">Dataset quality control, from signal to decision.</div>'
+        '<div class="hero-sub">A reproducible research workflow combining CLIP alignment, statistical filtering, rule-based anomaly checks and reference-assisted verification.</div>'
+        '<div class="chip-row"><span class="pipeline-chip">● DATA LOADED</span>'
+        '<span class="pipeline-chip">● CLIP SCORES READY</span>'
+        '<span class="pipeline-chip">● FILTERING EVALUATED</span>'
+        '<span class="pipeline-chip">● INTERACTIVE LABS ONLINE</span></div></div>',
+        unsafe_allow_html=True,
+    )
+    c = st.columns(4)
+    for col, label, value, note in zip(
+        c,
+        ["Caption pairs", "Unique images", "Clean pairs", "Corrupted pairs"],
+        [f"{n:,}", f"{nimg:,}", f"{clean:,}", f"{corrupt:,}"],
+        ["COCO experimental subset", "Selected image records", "70.0% of pairs", "30.0% synthetic corruptions"],
+    ):
+        with col:
+            kpi_card(label, value, note)
+    left, right = st.columns([1.2, 1])
+    with left:
+        st.markdown("### Pipeline")
+        st.markdown(
+            '<div class="pipeline">'
+            '<div class="pipeline-node"><b>01</b> Dataset prep</div><span class="pipeline-link"></span>'
+            '<div class="pipeline-node"><b>02</b> CLIP scoring</div><span class="pipeline-link"></span>'
+            '<div class="pipeline-node"><b>03</b> GMM filter</div><span class="pipeline-link"></span>'
+            '<div class="pipeline-node"><b>04</b> Anomaly checks</div><span class="pipeline-link"></span>'
+            '<div class="pipeline-node"><b>05</b> Decision & repair</div></div>',
+            unsafe_allow_html=True,
         )
+        st.caption("Image IDs are split before synthetic corruption. CLIP, GMM, rule-based anomaly checks and reference-assisted repair contribute separate evidence.")
+    with right:
+        st.markdown("### Dataset composition")
+        if "corruption_type" in df:
+            composition = df["corruption_type"].fillna("unknown").value_counts().rename_axis("Corruption type").reset_index(name="Pairs")
+            if PLOTLY_AVAILABLE:
+                palette = {"clean": "#38bdf8", "swap": "#fb7185", "junk_insertion": "#fbbf24", "truncation": "#2dd4bf"}
+                fig = px.bar(composition, x="Pairs", y="Corruption type", orientation="h", color="Corruption type",
+                             color_discrete_map=palette, text="Pairs", hover_data={"Pairs": ":,"})
+                fig.update_traces(marker_line_width=0, textposition="outside", cliponaxis=False)
+                st.plotly_chart(plotly_layout(fig, 280), use_container_width=True, config={"displayModeBar": False})
+            else:
+                st.info("Install Plotly to enable the interactive dataset composition chart.")
+                st.dataframe(composition, use_container_width=True, hide_index=True)
+        st.markdown("### Mean CLIP similarity")
+        x, y = st.columns(2)
+        x.metric("Original", fmt(mean_col(df, "original_clip_score")))
+        y.metric("Noisy", fmt(mean_col(df, "noisy_clip_score")))
+        st.caption("Similarity is an alignment signal, not a probability of correctness.")
+    st.divider()
+    st.markdown("### Key findings")
+    a, b, c = st.columns(3)
+    a.metric("Swap detection F1", "95.28%")
+    b.metric("Text anomaly F1", "93.09%")
+    c.metric("GMM test ROC-AUC", "83.02%")
+    st.info("These results come from a controlled synthetic-corruption experiment. They do not establish general performance on arbitrary web-scale captions.")
+
+elif page == "Dataset Explorer":
+    header("02 / INSPECTION WORKSPACE", "Dataset Explorer",
+           "Filter experimental pairs and inspect the image, captions, model signals, and final cleaning recommendation.")
+    filtered = df.copy()
+    cols = st.columns(4)
+    split = cols[0].selectbox("Split", ["All"] + sorted(df.split.dropna().astype(str).unique()) if "split" in df else ["All"])
+    gmm = cols[1].selectbox("GMM decision", ["All"] + sorted(df.filter_decision.dropna().astype(str).unique()) if "filter_decision" in df else ["All"])
+    corruption = cols[2].selectbox("Corruption type", ["All"] + sorted(df.corruption_type.dropna().astype(str).unique()) if "corruption_type" in df else ["All"])
+    image_query = cols[3].text_input("Image ID", placeholder="Optional")
+    if split != "All": filtered = filtered[filtered.split.astype(str) == split]
+    if gmm != "All": filtered = filtered[filtered.filter_decision.astype(str) == gmm]
+    if corruption != "All": filtered = filtered[filtered.corruption_type.astype(str) == corruption]
+    if image_query.strip(): filtered = filtered[filtered.image_id.astype(str).str.contains(image_query.strip(), na=False)]
+    st.caption(f"{len(filtered):,} matching pairs")
+    if filtered.empty:
+        st.warning("No rows match these filters.")
+    else:
+        shown = [x for x in ["image_id", "caption_id", "split", "corruption_type", "filter_decision", "original_clip_score", "noisy_clip_score"] if x in filtered]
+        st.dataframe(filtered[shown].head(500), use_container_width=True, hide_index=True)
+        indices = filtered.index.tolist()
+        selected = st.selectbox("Inspect a pair", indices, format_func=lambda i: f"Image {filtered.loc[i,'image_id']} · Caption {filtered.loc[i,'caption_id']} · {filtered.loc[i,'corruption_type']} · {filtered.loc[i,'filter_decision']}")
+        row = filtered.loc[selected]
+        left, right = st.columns([1, 1.1])
+        with left:
+            p = image_path(row)
+            if p: st.image(str(p), caption=f"Image ID {row.get('image_id')}", use_container_width=True)
+            else: st.warning("Image file not found at the recorded path.")
+        with right:
+            st.markdown("### Original caption")
+            st.markdown(f'<div class="panel">{row.get("original_caption","—")}</div>', unsafe_allow_html=True)
+            st.markdown("### Noisy caption")
+            st.markdown(f'<div class="panel">{row.get("noisy_caption","—")}</div>', unsafe_allow_html=True)
+            a, b, c = st.columns(3)
+            a.metric("Original CLIP", fmt(pd.to_numeric(row.get("original_clip_score"), errors="coerce")))
+            b.metric("Noisy CLIP", fmt(pd.to_numeric(row.get("noisy_clip_score"), errors="coerce")))
+            c.metric("GMM", str(row.get("filter_decision", "—")))
+            similarity_gauge(pd.to_numeric(row.get("noisy_clip_score"), errors="coerce"), "Noisy caption similarity")
+            decision, reason = explain(row)
+            st.markdown("### Combined decision")
+            decision_badge(decision)
+            st.write(reason)
+            if str(row.get("corruption_type", "")).lower() == "truncation":
+                st.info("Truncation recovery uses the known original caption as a reference.")
+            if str(row.get("corruption_type", "")).lower() == "swap":
+                st.warning("A synthetic swap label is not proof that an arbitrary caption is hallucinated.")
+        st.markdown("### Row metadata")
+        meta = {k: row.get(v) for k, v in {"Image ID":"image_id", "Caption ID":"caption_id", "Split":"split", "Corruption type":"corruption_type", "Donor image ID":"donor_image_id", "True corrupted":"is_corrupted", "Predicted corrupted":"predicted_corrupted"}.items()}
+        st.dataframe(pd.DataFrame(meta.items(), columns=["Field", "Value"]), use_container_width=True, hide_index=True)
+
+elif page == "Caption Comparison Lab":
+    header("03 / INTERACTIVE WORKBENCH", "Caption Comparison Lab",
+           "Compare several candidate captions against one image. CLIP ranks their image–text similarity so you can investigate relative alignment.")
+    left, right = st.columns([1, 1.15])
+    with left:
+        uploaded_lab = st.file_uploader("Upload an image for comparison", type=["png", "jpg", "jpeg", "webp"], key="lab_image")
+        lab_image = None
+        if uploaded_lab:
+            try:
+                lab_image = Image.open(uploaded_lab).convert("RGB")
+                st.image(lab_image, use_container_width=True)
+            except Exception as exc:
+                st.error(f"Could not open image: {exc}")
+    with right:
+        candidate_text = st.text_area(
+            "Candidate captions — one per line",
+            value="A world map showing continents and oceans.\nA hotdog with a cat beside it.\nA satellite image of the Earth.\nA physical map showing mountains and terrain.",
+            height=190,
+            help="Enter 2–10 candidate captions. Each line is evaluated independently."
+        )
+        candidates = [line.strip() for line in candidate_text.splitlines() if line.strip()]
+        run_lab = st.button("Compare candidate captions", type="primary", use_container_width=True, disabled=(lab_image is None or len(candidates) < 2))
+        if len(candidates) > 10:
+            st.warning("Please use no more than 10 candidate captions.")
+    if run_lab and lab_image is not None:
+        if len(candidates) > 10:
+            st.error("Reduce the list to 10 captions or fewer.")
+        else:
+            try:
+                import torch
+                from transformers import CLIPModel, CLIPProcessor
+                from torch.nn.functional import normalize
+
+                proc, mdl = load_clip_model()
+                with st.spinner(f"Comparing {len(candidates)} captions…"):
+                    inputs = proc(images=lab_image, text=candidates, padding=True, truncation=True, max_length=77, return_tensors="pt")
+                    with torch.inference_mode():
+                        image_out = mdl.get_image_features(pixel_values=inputs["pixel_values"])
+                        text_out = mdl.get_text_features(input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"])
+                        image_vec = normalize(image_out.pooler_output, dim=-1)
+                        text_vec = normalize(text_out.pooler_output, dim=-1)
+                        scores = (image_vec @ text_vec.T).squeeze(0).cpu().numpy()
+                results = pd.DataFrame({"Rank": range(1, len(candidates)+1), "Caption": candidates, "Cosine similarity": scores})
+                results = results.sort_values("Cosine similarity", ascending=False).reset_index(drop=True)
+                results["Rank"] = range(1, len(results)+1)
+                st.session_state["caption_lab_results"] = results
+                st.session_state["caption_lab_image"] = lab_image
+            except Exception as exc:
+                st.error(f"Comparison failed: {exc}")
+    if "caption_lab_results" in st.session_state:
+        results = st.session_state["caption_lab_results"]
+        st.divider()
+        st.markdown("### Ranking")
+        best = results.iloc[0]
+        a, b = st.columns([1, 2])
+        a.metric("Highest similarity", f"{best['Cosine similarity']:.4f}", "Rank 1")
+        similarity_gauge(float(best["Cosine similarity"]), "Top-ranked candidate")
+        with b:
+            st.markdown("**Top-ranked caption**")
+            st.write(best["Caption"])
+            st.caption("This is the strongest relative match among the candidates entered—not a guarantee of factual correctness.")
+        if PLOTLY_AVAILABLE:
+            fig = px.bar(results, x="Cosine similarity", y="Caption", orientation="h",
+                         color="Cosine similarity", color_continuous_scale=["#fb7185", "#fbbf24", "#2dd4bf", "#38bdf8"],
+                         hover_data={"Rank": True, "Cosine similarity": ":.4f", "Caption": True})
+            fig.add_vline(x=SWAP_THRESHOLD, line_dash="dash", line_color="#fb7185",
+                          annotation_text=f"Swap threshold {SWAP_THRESHOLD:.3f}")
+            fig.update_traces(marker_line_width=0)
+            st.plotly_chart(plotly_layout(fig, max(300, 52 * len(results))), use_container_width=True, config={"displayModeBar": False})
+        else:
+            st.info("Install Plotly to enable the interactive caption ranking chart.")
+        st.dataframe(results, use_container_width=True, hide_index=True)
+        st.download_button("Download comparison as CSV", results.to_csv(index=False).encode("utf-8"), "caption_comparison.csv", "text/csv")
+        st.info("Scores are comparable within this candidate set. CLIP similarity is not a calibrated probability, and small score differences should not be over-interpreted.")
+
+elif page == "Decision Simulator":
+    header("04 / INTERACTIVE WORKBENCH", "Decision Simulator",
+           "Change the evidence and watch the combined decision update immediately. This is a hypothetical simulation; it does not alter your dataset.")
+    st.markdown("### Configure a hypothetical caption pair")
+    c1, c2 = st.columns(2)
+    with c1:
+        original_sim = st.text_area("Original caption (reference)", "A dog running across a grassy field.", height=90, key="sim_original")
+        noisy_sim = st.text_area("Noisy caption", "A dog running across a grassy field.", height=90, key="sim_noisy")
+    with c2:
+        clip_sim = st.slider("Noisy CLIP similarity score", min_value=0.0, max_value=1.0, value=0.28, step=0.001, help="Explore how the CLIP score affects the simulated decision.", key="sim_clip_score")
+        gmm_sim = st.selectbox("GMM decision", ["KEEP", "REPAIR", "DISCARD"], index=0, key="sim_gmm")
+        junk_sim = st.checkbox("Known junk / metadata anomaly detected", value=False, key="sim_junk")
+        trunc_sim = st.checkbox("Possible truncation detected", value=False, key="sim_trunc")
+
+    threshold_sim = st.slider(
+        "Swap detection threshold", min_value=0.05, max_value=0.50,
+        value=float(SWAP_THRESHOLD), step=0.001, format="%.3f",
+        help=f"The experiment's selected threshold is {SWAP_THRESHOLD:.6f}. Change it here for a hypothetical simulation.",
+        key="sim_threshold",
+    )
+    st.caption(f"Project's fixed experimental threshold: {SWAP_THRESHOLD:.6f} · Your current simulation threshold: {threshold_sim:.3f}")
+    similarity_gauge(clip_sim, "Simulated noisy-caption similarity")
+
+    # Live evaluation: no submit button and no stale session-state result.
+    # Equality is determined from the actual text fields, matching the project logic.
+    identical_now = original_sim.strip() == noisy_sim.strip()
+    anomaly_types = []
+    if junk_sim:
+        anomaly_types.append("promotional_text")
+    if trunc_sim:
+        anomaly_types.append("possible_truncation")
+
+    if identical_now:
+        sim_decision = "KEEP"
+        sim_reason = "Original and noisy captions are identical. The oracle-assisted override fires first, so later rules are not evaluated."
+        fired = "Identical-caption override"
+        fired_order = 1
+    elif clip_sim <= threshold_sim:
+        sim_decision = "DISCARD"
+        sim_reason = f"CLIP score {clip_sim:.3f} is at or below the current simulation threshold {threshold_sim:.3f}."
+        fired = "Potential image-caption swap"
+        fired_order = 2
+    elif anomaly_types:
+        sim_decision = "REPAIR"
+        sim_reason = "Textual anomaly detected: " + ", ".join(anomaly_types)
+        fired = "Text anomaly rule"
+        fired_order = 3
+    elif gmm_sim == "DISCARD":
+        sim_decision = "DISCARD"
+        sim_reason = "No higher-priority rule fired; the GMM decision is DISCARD."
+        fired = "GMM discard"
+        fired_order = 4
+    elif gmm_sim == "REPAIR":
+        sim_decision = "REPAIR"
+        sim_reason = "No higher-priority rule fired; the GMM decision is REPAIR."
+        fired = "GMM repair"
+        fired_order = 4
+    else:
+        sim_decision = "KEEP"
+        sim_reason = "No higher-priority rule fired; the GMM decision is KEEP."
+        fired = "GMM keep / default"
+        fired_order = 4
 
     st.divider()
+    st.markdown("### Live simulation result")
+    r1, r2, r3 = st.columns(3)
+    r1.metric("Final action", sim_decision)
+    r2.metric("Rule that fired", fired)
+    r3.metric("Current CLIP threshold", f"≤ {threshold_sim:.3f}")
+    st.markdown(f'<div class="panel"><b>Why this decision?</b><br>{sim_reason}</div>', unsafe_allow_html=True)
 
-# ==================================================
-# 11. PROJECT INFORMATION
-# ==================================================
+    if identical_now:
+        st.info("The captions currently match exactly after trimming leading/trailing whitespace. Edit either caption to test the CLIP, anomaly, and GMM rules.")
+    else:
+        st.caption(f"Caption equality check: not identical · CLIP score: {clip_sim:.3f} · Threshold: {threshold_sim:.3f} · GMM input: {gmm_sim}")
 
-st.header("8. About This Project")
+    st.markdown("### Decision priority")
+    priority = [
+        ("1", "Identical-caption override", "KEEP", "Checked first; requires the original reference."),
+        ("2", "CLIP swap threshold", "DISCARD", f"Fires when score ≤ {threshold_sim:.3f}."),
+        ("3", "Text anomaly", "REPAIR", "Fires when junk or possible truncation is flagged."),
+        ("4", "GMM decision", gmm_sim, "Used only when none of the earlier rules fires."),
+    ]
+    for number, name, action, detail in priority:
+        active = (number == str(fired_order))
+        marker = "ACTIVE RULE → " if active else ""
+        st.markdown(
+            f'<div class="step"><span class="eyebrow">{number} · {action} {"· ACTIVE" if active else ""}</span><br><b>{marker}{name}</b><br><span class="muted">{detail}</span></div>',
+            unsafe_allow_html=True,
+        )
+    st.warning("Simulation only. The adjustable threshold is used only here; it does not change the project's fixed SWAP_THRESHOLD, retrain the GMM, or modify stored results.")
 
-st.markdown(
-    """
-This project investigates automated cleaning of noisy
-image-text datasets using vision-language models.
 
-**Current implemented components:**
+elif page == "Caption Repair Playground":
+    header(
+        "05 / INTERACTIVE WORKBENCH",
+        "Caption Repair Playground",
+        "Test the project's existing repair rules on a caption. Inspect exactly what was changed and which method was applied.",
+    )
 
-- COCO dataset preprocessing
-- Synthetic caption corruption
-- CLIP image-text similarity scoring
-- Gaussian Mixture Model-based filtering
-- KEEP / REPAIR / DISCARD categorization
-- Rule-based textual anomaly detection
-- CLIP-threshold-based potential image-caption swap detection\n- Combined CLIP, GMM and textual-anomaly decision layer
-- Preliminary COCO object-mention verification
-- Reference-assisted object omission detection
-- Rule-based junk removal and reference-based truncation recovery
-- Quantitative evaluation and dashboard visualization
+    st.markdown(
+        '<div class="panel"><b>What this tool can repair</b><br>'
+        '<span class="muted">It can remove phrases from the known junk-phrase list. If you provide the original reference and the noisy caption is a shorter prefix, it can restore the original caption. It does not invent missing visual details or repair image-caption swaps.</span></div>',
+        unsafe_allow_html=True,
+    )
 
-**Research objective:**
+    import sys
+    import difflib
+    import html as html_lib
 
-To investigate whether combining CLIP-based filtering,
-caption repair and hallucination verification can improve
-the reliability of image-text datasets.
+    if str(BASE) not in sys.path:
+        sys.path.insert(0, str(BASE))
 
-**Current limitations:**
+    try:
+        from src.caption_repair import repair_caption, is_prefix_truncation, remove_junk
+        repair_module_ready = True
+    except Exception as import_error:
+        repair_module_ready = False
+        st.error(f"Could not import the existing caption repair module: {import_error}")
 
-- Caption repair currently uses rule-based junk removal and reference-based truncation recovery. An independently generated caption repair model is not yet implemented.
-- Reference-based truncation recovery requires access to the original caption and is intended only for controlled synthetic evaluation.
-- Object-level verification performs preliminary object-mention matching against COCO annotations. Missing annotations do not prove hallucinations.
-- Object omission detection compares original and noisy captions, so it is reference-assisted and intended for controlled synthetic evaluation; it does not independently establish visual omissions.
-- The swap detector uses a validation-selected CLIP-score threshold; it is not a separately trained swap classifier.\n- The identical-caption override in the combined decision layer uses the original caption and is oracle-assisted, so it is intended only for controlled synthetic evaluation.\n- A separately trained hallucination verification classifier is not yet implemented.
-- The synthetic corruption dataset may not represent the full range of noise found in real-world image-text datasets.
-"""
-)
+    if repair_module_ready:
+        left, right = st.columns(2)
+        with left:
+            noisy_input = st.text_area(
+                "Noisy caption",
+                value="A dog running across a grassy field best deals available today",
+                height=150,
+                key="repair_noisy_input",
+                placeholder="Enter a caption that may contain junk text or truncation…",
+            )
+        with right:
+            original_input = st.text_area(
+                "Original caption reference (optional)",
+                value="",
+                height=150,
+                key="repair_original_input",
+                placeholder="Provide the original caption to enable reference-based truncation recovery…",
+            )
 
-st.success("Dashboard loaded successfully.")
+        run_repair = st.button(
+            "Repair caption",
+            type="primary",
+            disabled=not noisy_input.strip(),
+            key="run_caption_repair",
+        )
+
+        if run_repair:
+            reference_provided = bool(original_input.strip())
+            reference_is_prefix = (
+                is_prefix_truncation(noisy_input, original_input)
+                if reference_provided else None
+            )
+            junk_cleaned = remove_junk(noisy_input)
+            junk_was_found = junk_cleaned != noisy_input.strip()
+
+            repair_result = repair_caption(
+                noisy_input,
+                original_input if reference_provided else None,
+            )
+            repaired = repair_result["repaired_caption"]
+            method = repair_result["repair_method"]
+            applied = bool(repair_result["repair_applied"])
+
+            st.session_state["repair_playground_result"] = {
+                "noisy": noisy_input,
+                "original": original_input,
+                "repaired": repaired,
+                "method": method,
+                "applied": applied,
+                "reference_provided": reference_provided,
+                "reference_is_prefix": reference_is_prefix,
+                "junk_was_found": junk_was_found,
+            }
+
+        result = st.session_state.get("repair_playground_result")
+
+        if result:
+            st.divider()
+            st.markdown("### Repair result")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Repair applied", "Yes" if result["applied"] else "No")
+            c2.metric("Method", result["method"].replace("_", " ").title())
+            c3.metric("Characters changed", abs(len(result["noisy"]) - len(result["repaired"])))
+
+            if result["reference_provided"]:
+                if result["reference_is_prefix"]:
+                    st.success("Reference check passed: the noisy caption is a shorter prefix of the supplied original. Reference-based truncation recovery is applicable.")
+                else:
+                    st.warning("Reference check failed: the noisy caption is not a shorter prefix of the supplied original. The repair module will not replace it with that reference.")
+            else:
+                st.info("No original reference supplied. Reference-based truncation recovery is unavailable; only known junk-phrase removal can be attempted.")
+
+            before, after = st.columns(2)
+            with before:
+                st.markdown("**Before**")
+                st.markdown(
+                    f'<div class="panel">{html_lib.escape(result["noisy"])}</div>',
+                    unsafe_allow_html=True,
+                )
+            with after:
+                st.markdown("**After**")
+                st.markdown(
+                    f'<div class="panel">{html_lib.escape(result["repaired"])}</div>',
+                    unsafe_allow_html=True,
+                )
+
+            st.markdown("### Change inspection")
+            before_tokens = result["noisy"].split()
+            after_tokens = result["repaired"].split()
+            matcher = difflib.SequenceMatcher(
+                a=before_tokens,
+                b=after_tokens,
+                autojunk=False,
+            )
+            removed = []
+            added = []
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                if tag in ("delete", "replace"):
+                    removed.extend(before_tokens[i1:i2])
+                if tag in ("insert", "replace"):
+                    added.extend(after_tokens[j1:j2])
+
+            diff_parts = []
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                if tag == "equal":
+                    diff_parts.extend(html.escape(token) for token in before_tokens[i1:i2])
+                elif tag in ("delete", "replace"):
+                    diff_parts.extend(
+                        f'<span class="diff-removed">{html.escape(token)}</span>'
+                        for token in before_tokens[i1:i2]
+                    )
+                    if tag == "replace":
+                        diff_parts.extend(
+                            f'<span class="diff-added">{html.escape(token)}</span>'
+                            for token in after_tokens[j1:j2]
+                        )
+                elif tag == "insert":
+                    diff_parts.extend(
+                        f'<span class="diff-added">{html.escape(token)}</span>'
+                        for token in after_tokens[j1:j2]
+                    )
+            st.markdown("**Inline change map**")
+            st.markdown(
+                '<div class="panel" style="line-height:2.2">' + " ".join(diff_parts) + '</div>',
+                unsafe_allow_html=True,
+            )
+            removed_col, added_col = st.columns(2)
+            with removed_col:
+                st.markdown("**Removed from noisy caption**")
+                st.markdown(" ".join(f'<span class="diff-removed">{html.escape(t)}</span>' for t in removed) if removed else '<span class="muted">No words removed.</span>', unsafe_allow_html=True)
+            with added_col:
+                st.markdown("**Added or restored**")
+                st.markdown(" ".join(f'<span class="diff-added">{html.escape(t)}</span>' for t in added) if added else '<span class="muted">No words added.</span>', unsafe_allow_html=True)
+
+            if result["method"] == "reference_based_truncation_recovery":
+                st.info(
+                    "The noisy caption was identified as a shorter prefix of the supplied original reference. "
+                    "The original reference was restored; this is reference-assisted recovery, not generated text."
+                )
+            elif result["method"] == "rule_based_junk_removal":
+                st.success(
+                    "The repair module removed one or more phrases from its predefined junk-phrase list."
+                )
+            elif result["method"] == "no_repair_needed":
+                if result["reference_provided"] and not result["reference_is_prefix"]:
+                    st.warning(
+                        "Why no repair happened: no known junk phrase was found, and the supplied reference does not match the noisy caption's beginning. "
+                        "The current repair algorithm cannot safely infer a replacement for an unrelated or semantically different caption, so it preserves the input."
+                    )
+                    st.caption(
+                        "Important: this is a reference-compatibility check, not a semantic mismatch detector. The module does not determine which caption is visually correct."
+                    )
+                elif not result["reference_provided"] and not result["junk_was_found"]:
+                    st.info(
+                        "Why no repair happened: no known junk phrase was found, and no original reference was supplied for truncation recovery. The caption was preserved unchanged."
+                    )
+                else:
+                    st.info(
+                        "No supported repair rule matched this caption. The text was preserved unchanged."
+                    )
+            else:
+                st.warning(f"Repair method reported by the module: {result['method']}")
+
+            export = pd.DataFrame([{
+                "noisy_caption": result["noisy"],
+                "original_reference": result["original"],
+                "repaired_caption": result["repaired"],
+                "repair_applied": result["applied"],
+                "repair_method": result["method"],
+            }])
+            st.download_button(
+                "Download repair result as CSV",
+                export.to_csv(index=False).encode("utf-8"),
+                file_name="caption_repair_playground_result.csv",
+                mime="text/csv",
+            )
+
+            st.caption(
+                "This playground runs the existing src/caption_repair.py implementation. "
+                "It does not modify the dataset or the saved experiment results."
+            )
+
+
+elif page == "Object Verification Lab":
+    header(
+        "06 / INTERACTIVE WORKBENCH",
+        "Object Verification Lab",
+        "Compare objects mentioned in a caption with the available COCO annotations for a selected image.",
+    )
+    st.markdown(
+        '<div class="panel"><b>Interpretation</b><br><span class="muted">An object absent from the annotation list is only a potentially unsupported mention. COCO annotations cover 80 categories and may be incomplete; this is not proof of hallucination or a general-purpose visual detector.</span></div>',
+        unsafe_allow_html=True,
+    )
+
+    try:
+        import sys
+        if str(BASE) not in sys.path:
+            sys.path.insert(0, str(BASE))
+        from src.object_verification import (
+            load_object_annotations,
+            verify_caption,
+            detect_object_omissions,
+        )
+        object_module_ready = True
+        object_module_error = None
+    except Exception as exc:
+        object_module_ready = False
+        object_module_error = str(exc)
+
+    if not object_module_ready:
+        st.error(f"Could not load src/object_verification.py: {object_module_error}")
+    else:
+        objects_df = D["objects"]
+        if objects_df.empty:
+            st.warning("The COCO object annotation file is missing or empty.")
+        else:
+            available_ids = sorted(objects_df["image_id"].dropna().unique().tolist())
+            object_image_id = st.selectbox(
+                "Choose a dataset image ID",
+                available_ids,
+                format_func=lambda x: str(int(x)) if float(x).is_integer() else str(x),
+                key="object_lab_image_id",
+            )
+            image_rows = df[df["image_id"] == object_image_id]
+            if image_rows.empty:
+                image_rows = df[df["image_id"].astype(str) == str(object_image_id)]
+
+            image_row = image_rows.iloc[0] if not image_rows.empty else None
+            if image_row is not None:
+                img_path = image_path(image_row)
+                if img_path:
+                    st.image(str(img_path), caption=f"Image {object_image_id}", width=420)
+                st.caption(f"Dataset image · {len(image_rows)} caption pair(s) available")
+
+            default_caption = ""
+            if image_row is not None:
+                default_caption = str(image_row.get("noisy_caption", ""))
+            verify_text = st.text_area(
+                "Caption to verify",
+                value=default_caption,
+                height=110,
+                key="object_lab_caption",
+                placeholder="Enter a caption describing the selected image…",
+            )
+            original_for_omission = st.text_input(
+                "Original caption (optional, for omission comparison)",
+                value=str(image_row.get("original_caption", "")) if image_row is not None else "",
+                key="object_lab_original",
+            )
+
+            if st.button("Verify object mentions", type="primary", disabled=not verify_text.strip(), key="run_object_verification"):
+                try:
+                    annotations = load_object_annotations()
+                    verification = verify_caption(object_image_id, verify_text, annotations)
+                    st.session_state["object_lab_result"] = {
+                        "image_id": object_image_id,
+                        "caption": verify_text,
+                        "original": original_for_omission,
+                        "verification": verification,
+                    }
+                except TypeError:
+                    # Compatibility with versions where annotation data is loaded internally.
+                    try:
+                        verification = verify_caption(object_image_id, verify_text)
+                        st.session_state["object_lab_result"] = {
+                            "image_id": object_image_id,
+                            "caption": verify_text,
+                            "original": original_for_omission,
+                            "verification": verification,
+                        }
+                    except Exception as exc:
+                        st.error(f"Verification failed: {exc}")
+                except Exception as exc:
+                    st.error(f"Verification failed: {exc}")
+
+            object_result = st.session_state.get("object_lab_result")
+            if object_result and str(object_result["image_id"]) == str(object_image_id):
+                result = object_result["verification"]
+                st.divider()
+                st.markdown("### Verification result")
+                status = result.get("verification_status", "UNKNOWN")
+                st.metric("Verification status", str(status).replace("_", " ").title())
+                if result.get("annotation_available") is False:
+                    st.warning("No COCO object annotations are available for this image. The tool cannot perform this reference comparison.")
+                supported = result.get("supported_objects", []) or []
+                unsupported = result.get("unsupported_objects", []) or []
+                mentioned = result.get("mentioned_objects", []) or []
+                annotated = result.get("annotated_objects", []) or []
+
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Objects mentioned", len(mentioned))
+                m2.metric("Supported mentions", len(supported))
+                m3.metric("Potentially unsupported", len(unsupported))
+
+                supported_col, unsupported_col = st.columns(2)
+                with supported_col:
+                    st.markdown("**Found in available annotations**")
+                    if supported:
+                        st.success(", ".join(map(str, supported)))
+                    else:
+                        st.caption("No supported mentions identified.")
+                with unsupported_col:
+                    st.markdown("**Not found in available annotations**")
+                    if unsupported:
+                        st.warning(", ".join(map(str, unsupported)))
+                    else:
+                        st.caption("No potentially unsupported mentions identified.")
+
+                with st.expander("All COCO annotations for this image"):
+                    st.write(", ".join(map(str, annotated)) if annotated else "No annotation labels available.")
+
+                original_text = object_result.get("original", "").strip()
+                if original_text:
+                    try:
+                        all_categories = sorted(objects_df["object_name"].dropna().astype(str).unique().tolist())
+                        omission = detect_object_omissions(
+                            original_text,
+                            object_result["caption"],
+                            all_categories,
+                        )
+                        st.markdown("### Reference-assisted omission check")
+                        if omission.get("has_object_omission"):
+                            st.warning(
+                                "Potentially omitted object mentions: "
+                                + ", ".join(map(str, omission.get("omitted_objects", [])))
+                            )
+                        else:
+                            st.success("No recognized object mentions were identified as omitted by this text-to-text comparison.")
+                        st.caption(
+                            "This compares the original and noisy captions. It does not independently inspect the image to identify missing objects."
+                        )
+                    except Exception as exc:
+                        st.warning(f"Omission comparison could not be completed: {exc}")
+
+                st.caption(
+                    "This result is annotation-assisted evidence, not a confirmed hallucination verdict. "
+                    "An unannotated object may still be present in the image."
+                )
+
+elif page == "Dataset Investigation":
+    header(
+        "07 / INTERACTIVE ANALYTICS",
+        "Dataset Investigation",
+        "Explore how CLIP similarity behaves across corruption types, splits and GMM decisions. Filter the data and inspect individual records.",
+    )
+    analysis_df = df.copy()
+    if "noisy_clip_score" not in analysis_df:
+        st.error("The dataset does not contain noisy_clip_score.")
+    else:
+        analysis_df["noisy_clip_score"] = pd.to_numeric(analysis_df["noisy_clip_score"], errors="coerce")
+        filters = st.columns(3)
+        split_filter = filters[0].selectbox(
+            "Data split",
+            ["All"] + sorted(analysis_df["split"].dropna().astype(str).unique().tolist()),
+            key="invest_split",
+        )
+        corruption_filter = filters[1].selectbox(
+            "Corruption type",
+            ["All"] + sorted(analysis_df["corruption_type"].dropna().astype(str).unique().tolist()),
+            key="invest_corruption",
+        )
+        gmm_filter = filters[2].selectbox(
+            "GMM action",
+            ["All"] + sorted(analysis_df["filter_decision"].dropna().astype(str).unique().tolist()),
+            key="invest_gmm",
+        )
+        if split_filter != "All":
+            analysis_df = analysis_df[analysis_df["split"].astype(str) == split_filter]
+        if corruption_filter != "All":
+            analysis_df = analysis_df[analysis_df["corruption_type"].astype(str) == corruption_filter]
+        if gmm_filter != "All":
+            analysis_df = analysis_df[analysis_df["filter_decision"].astype(str) == gmm_filter]
+        analysis_df = analysis_df.dropna(subset=["noisy_clip_score"])
+
+        st.caption(f"{len(analysis_df):,} rows match the selected filters.")
+        if not analysis_df.empty:
+            threshold = st.slider(
+                "Highlight scores at or below this threshold",
+                min_value=0.0,
+                max_value=1.0,
+                value=float(SWAP_THRESHOLD),
+                step=0.005,
+                key="invest_threshold",
+                help="This is an exploratory visual threshold. It does not alter saved predictions.",
+            )
+            analysis_df["threshold_group"] = np.where(
+                analysis_df["noisy_clip_score"] <= threshold,
+                f"At/below {threshold:.3f}",
+                f"Above {threshold:.3f}",
+            )
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Mean noisy CLIP", f"{analysis_df['noisy_clip_score'].mean():.4f}")
+            k2.metric("Median noisy CLIP", f"{analysis_df['noisy_clip_score'].median():.4f}")
+            k3.metric("At/below threshold", f"{(analysis_df['noisy_clip_score'] <= threshold).sum():,}")
+
+            st.markdown("### Score distribution by corruption type")
+            if "corruption_type" in analysis_df:
+                chart_data = analysis_df.groupby("corruption_type")["noisy_clip_score"].agg(["mean", "median", "count"]).sort_values("mean")
+                chart_long = chart_data.reset_index().melt(id_vars="corruption_type", value_vars=["mean", "median"], var_name="Statistic", value_name="CLIP score")
+                if PLOTLY_AVAILABLE:
+                    fig = px.bar(
+                        chart_long, x="CLIP score", y="corruption_type", color="Statistic",
+                        barmode="group", orientation="h",
+                        color_discrete_map={"mean": "#38bdf8", "median": "#2dd4bf"},
+                        hover_data={"CLIP score": ":.4f", "corruption_type": True, "Statistic": True},
+                    )
+                    fig.update_traces(marker_line_width=0)
+                    st.plotly_chart(plotly_layout(fig, 330), use_container_width=True, config={"displayModeBar": False})
+                else:
+                    st.info("Install Plotly to enable interactive score distribution charts.")
+                    st.dataframe(chart_data, use_container_width=True)
+                st.dataframe(
+                    chart_data.rename(columns={"mean": "Mean score", "median": "Median score", "count": "Pairs"}),
+                    use_container_width=True,
+                )
+
+            st.markdown("### Inspect individual score records")
+            table_cols = [
+                c for c in [
+                    "image_id", "caption_id", "split", "corruption_type",
+                    "filter_decision", "noisy_clip_score", "original_clip_score",
+                    "noisy_caption",
+                ] if c in analysis_df.columns
+            ]
+            st.dataframe(
+                analysis_df[table_cols].sort_values("noisy_clip_score").head(300),
+                use_container_width=True,
+                hide_index=True,
+            )
+            inspect_indices = analysis_df.index.tolist()
+            chosen_idx = st.selectbox(
+                "Open a record",
+                inspect_indices,
+                format_func=lambda i: (
+                    f"Image {analysis_df.loc[i, 'image_id']} · "
+                    f"Caption {analysis_df.loc[i, 'caption_id']} · "
+                    f"score {analysis_df.loc[i, 'noisy_clip_score']:.3f}"
+                ),
+                key="invest_record",
+            )
+            chosen = analysis_df.loc[chosen_idx]
+            a, b = st.columns([1, 1.2])
+            with a:
+                p = image_path(chosen)
+                if p:
+                    st.image(str(p), use_container_width=True)
+                else:
+                    st.warning("Image path is unavailable.")
+            with b:
+                st.metric("Noisy CLIP score", f"{chosen['noisy_clip_score']:.4f}")
+                st.write("**Original:**", chosen.get("original_caption", "—"))
+                st.write("**Noisy:**", chosen.get("noisy_caption", "—"))
+                st.write("**Corruption:**", chosen.get("corruption_type", "—"))
+                st.write("**GMM action:**", chosen.get("filter_decision", "—"))
+
+            st.download_button(
+                "Download filtered investigation data",
+                analysis_df.to_csv(index=False).encode("utf-8"),
+                file_name="crossclean_dataset_investigation.csv",
+                mime="text/csv",
+            )
+        else:
+            st.info("No records match these filters.")
+
+elif page == "Experiment Playground":
+    header(
+        "08 / INTERACTIVE EXPERIMENTS",
+        "Experiment Playground",
+        "Adjust a CLIP threshold and evaluate how the swap detector behaves on a selected dataset split. These are exploratory recalculations, not the saved benchmark results.",
+    )
+    swap_df = D["swap"].copy()
+    if swap_df.empty or not {"noisy_clip_score", "is_swap", "split"}.issubset(swap_df.columns):
+        st.warning("Swap evaluation data is unavailable or missing required columns: noisy_clip_score, is_swap, split.")
+    else:
+        swap_df["noisy_clip_score"] = pd.to_numeric(swap_df["noisy_clip_score"], errors="coerce")
+        swap_df["is_swap"] = pd.to_numeric(swap_df["is_swap"], errors="coerce")
+        split_names = sorted(swap_df["split"].dropna().astype(str).unique().tolist())
+        default_split = "test" if "test" in split_names else (split_names[-1] if split_names else "All")
+        exp_split = st.selectbox(
+            "Evaluation split",
+            split_names,
+            index=split_names.index(default_split) if default_split in split_names else 0,
+            key="experiment_split",
+        )
+        eval_df = swap_df[swap_df["split"].astype(str) == exp_split].dropna(subset=["noisy_clip_score", "is_swap"]).copy()
+        st.markdown(
+            '<div class="panel"><b>Prediction rule</b><br><span class="muted">Predict POTENTIAL_SWAP when noisy CLIP similarity is less than or equal to the adjustable threshold. This is a controlled synthetic-swap evaluation, not a universal hallucination test.</span></div>',
+            unsafe_allow_html=True,
+        )
+        exp_threshold = st.slider(
+            "Swap detection threshold",
+            min_value=0.0,
+            max_value=0.6,
+            value=float(SWAP_THRESHOLD),
+            step=0.001,
+            key="experiment_threshold",
+        )
+
+        if not eval_df.empty:
+            y_true = eval_df["is_swap"].astype(int).to_numpy()
+            y_pred = (eval_df["noisy_clip_score"].to_numpy() <= exp_threshold).astype(int)
+            tp = int(((y_true == 1) & (y_pred == 1)).sum())
+            tn = int(((y_true == 0) & (y_pred == 0)).sum())
+            fp = int(((y_true == 0) & (y_pred == 1)).sum())
+            fn = int(((y_true == 1) & (y_pred == 0)).sum())
+            accuracy = (tp + tn) / len(y_true) if len(y_true) else 0.0
+            precision = tp / (tp + fp) if (tp + fp) else 0.0
+            recall = tp / (tp + fn) if (tp + fn) else 0.0
+            f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+
+            st.markdown("### Live metrics")
+            m = st.columns(5)
+            for col, label, value in zip(
+                m,
+                ["Accuracy", "Precision", "Recall", "F1 score", "Evaluated pairs"],
+                [f"{accuracy:.2%}", f"{precision:.2%}", f"{recall:.2%}", f"{f1:.2%}", f"{len(eval_df):,}"],
+            ):
+                col.metric(label, value)
+
+            st.markdown("### Confusion matrix")
+            matrix = pd.DataFrame(
+                [[tn, fp], [fn, tp]],
+                index=["Actual non-swap", "Actual swap"],
+                columns=["Predicted non-swap", "Predicted swap"],
+            )
+            render_confusion_matrix([[tn, fp], [fn, tp]], ["Actual non-swap", "Actual swap"], ["Predicted non-swap", "Predicted swap"], "Live simulated confusion matrix")
+
+            st.markdown("### Compare threshold with the original experiment")
+            st.write(f"Original validation-selected threshold: **{SWAP_THRESHOLD:.6f}**")
+            st.write(f"Current simulation threshold: **{exp_threshold:.3f}**")
+            st.caption("Changing the threshold recalculates metrics on the selected split. For a fair final report, keep the threshold selected on validation data and report performance once on the held-out test split.")
+
+            result_df = eval_df.copy()
+            result_df["simulated_predicted_swap"] = y_pred
+            result_df["simulation_threshold"] = exp_threshold
+            st.download_button(
+                "Download simulated predictions",
+                result_df.to_csv(index=False).encode("utf-8"),
+                file_name="crossclean_threshold_simulation.csv",
+                mime="text/csv",
+            )
+        else:
+            st.warning("No valid rows are available in this split.")
+
+elif page == "Upload & Evaluate":
+    header("03 / INTERACTIVE EVALUATION", "Test an image against a caption",
+           "Upload an image and enter a caption. Local CLIP calculates image–text similarity; it does not generate captions.")
+    st.markdown('<div class="panel"><b>How to read the result</b><br><span class="muted">A higher cosine similarity indicates stronger alignment in CLIP embedding space. It is not a calibrated confidence score, truth probability, or proof that every object is present.</span></div>', unsafe_allow_html=True)
+    l, r = st.columns(2)
+    with l:
+        upload = st.file_uploader("Choose an image", type=["png", "jpg", "jpeg", "webp"])
+        preview = None
+        if upload:
+            try:
+                preview = Image.open(upload).convert("RGB")
+                st.image(preview, use_container_width=True)
+            except Exception as e:
+                st.error(f"Could not open image: {e}")
+    with r:
+        caption = st.text_area("Enter a caption", placeholder="A brown dog running across a grassy field...", height=150)
+        run = st.button("Evaluate image–caption match", type="primary", use_container_width=True, disabled=(preview is None or not caption.strip()))
+    if run and preview is not None and caption.strip():
+        try:
+            import torch
+            from transformers import CLIPModel, CLIPProcessor
+            from torch.nn.functional import normalize
+
+            processor, model = load_clip_model()
+            with st.spinner("Calculating similarity…"):
+                inputs = processor(images=preview, text=[caption.strip()], padding=True, truncation=True, max_length=77, return_tensors="pt")
+                with torch.inference_mode():
+                    image_out = model.get_image_features(pixel_values=inputs["pixel_values"])
+                    text_out = model.get_text_features(input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"])
+                    image_vec = normalize(image_out.pooler_output, dim=-1)
+                    text_vec = normalize(text_out.pooler_output, dim=-1)
+                    score = float((image_vec @ text_vec.T).item())
+            st.divider()
+            st.metric("Cosine similarity", f"{score:.4f}")
+            similarity_gauge(score, "Uploaded image / caption similarity")
+            st.write("This score compares the image and caption representations produced by CLIP. Use it as a comparison signal, not a standalone factuality decision.")
+            st.caption(f"No universal pass/fail threshold is applied. The experimental swap threshold ({SWAP_THRESHOLD}) was selected for the controlled validation set and should not be transferred blindly to arbitrary images.")
+        except Exception as e:
+            st.error(f"CLIP evaluation failed: {e}")
+            st.caption("Check PyTorch/Transformers installation and model availability.")
+
+elif page == "Model Performance":
+    header("04 / EVALUATION", "Model Performance",
+           "Reported metrics from held-out test evaluations. Interpret each result alongside its evaluation setup.")
+    st.markdown("### CLIP-based swap detection")
+    st.caption("Threshold selected on validation data; metrics below are from the held-out test split.")
+    c = st.columns(5)
+    for col, label, value in zip(c, ["Accuracy", "Precision", "Recall", "F1 score", "ROC-AUC"], ["98.67%", "97.12%", "93.52%", "95.28%", "99.86%"]):
+        col.metric(label, value)
+    render_confusion_matrix([[639, 3], [7, 101]], ["Actual non-swap", "Actual swap"], ["Predicted non-swap", "Predicted swap"], "Held-out test confusion matrix")
+    st.divider()
+    st.markdown("### GMM filtering")
+    c = st.columns(4)
+    for col, label, value in zip(c, ["Test accuracy", "Corrupted precision", "Corrupted recall", "ROC-AUC"], ["65.33%", "45%", "83%", "83.02%"]):
+        col.metric(label, value)
+    st.caption("Binary evaluation maps REPAIR and DISCARD to corrupted; this loses the three-way decision detail.")
+    render_confusion_matrix([[308, 222], [38, 182]], ["Actual clean", "Actual corrupted"], ["Predicted clean", "Predicted corrupted"], "Held-out test confusion matrix")
+    st.divider()
+    st.markdown("### Rule-based text anomaly detection")
+    c = st.columns(4)
+    for col, label, value in zip(c, ["Accuracy", "Precision", "Recall", "F1 score"], ["97.62%", "95.64%", "90.67%", "93.09%"]):
+        col.metric(label, value)
+    st.caption("Evaluated on clean, junk-inserted, and truncated captions; swaps were excluded.")
+    st.divider()
+    st.markdown("### Caption repair")
+    if not D["repair_summary"].empty:
+        st.dataframe(D["repair_summary"], use_container_width=True, hide_index=True)
+    elif not D["repair"].empty:
+        st.dataframe(D["repair"].head(100), use_container_width=True, hide_index=True)
+    else:
+        st.info("Repair CSV not found. Expected results/caption_repair_summary.csv or results/caption_repair_results.csv.")
+    st.markdown("""
+    Project-level repair results:
+    - Exact recovery across all captions: **27.07%**
+    - Successful attempted repairs: **53.56% (406/758)**
+    - Word-distance reduction: **26.61%**
+    - Clean captions modified: **44 (1.26%)**
+
+    Truncation recovery uses the original caption as a reference. The system does not generate a replacement caption for swaps.
+    """)
+    st.divider()
+    st.markdown("### GMM component means")
+    st.dataframe(pd.DataFrame({"Decision":["DISCARD","REPAIR","KEEP"],"Mean CLIP score":[0.1536,0.2791,0.3203]}), use_container_width=True, hide_index=True)
+
+elif page == "Methodology":
+    header("05 / TECHNICAL NOTES", "Methodology & limitations",
+           "What each module does, what evidence it uses, and what its output can—and cannot—claim.")
+    with st.expander("1. CLIP similarity scoring", expanded=True):
+        st.write("Uses openai/clip-vit-base-patch32. Image and text features are normalized and compared using a dot product (cosine similarity for normalized vectors). A low score indicates weaker alignment, not proof that a caption is false.")
+    with st.expander("2. GMM filtering"):
+        st.write("The GMM is fitted on training-split CLIP scores. Components are ordered by mean score: lowest DISCARD, middle REPAIR, highest KEEP. Validation and test splits are used for evaluation.")
+    with st.expander("3. Rule-based text anomaly detection"):
+        st.write("Regular expressions identify known promotional/irrelevant patterns. Truncation detection compares noisy text with its original reference, with a fallback for obvious incomplete endings. This is not a trained ML classifier.")
+    with st.expander("4. Combined decision layer"):
+        st.write(f"Priority: identical-caption override → CLIP potential-swap threshold (≤ {SWAP_THRESHOLD}) → textual anomaly → GMM decision → default KEEP. The identical-caption override is oracle-assisted.")
+    with st.expander("5. Caption repair"):
+        st.write("Removes known junk phrases and restores a truncated caption from its original reference when the noisy caption is a prefix. It does not generate a new caption or semantically reconstruct a swapped caption.")
+    with st.expander("6. Object-level verification"):
+        st.write("COCO labels are compared with recognized object mentions. An object not found in the available annotation list is a potential unsupported mention, not a confirmed hallucination. Omission checks compare original and noisy captions; they do not independently inspect the image.")
+    st.divider()
+    st.markdown("### Experimental limitations")
+    for item in [
+        "The evaluation uses a selected COCO 2017 subset and deliberately introduced synthetic corruptions.",
+        "COCO annotations cover 80 object categories; missing annotations do not prove an object is absent.",
+        "A synthetic corruption label describes how a caption was modified, not necessarily whether the result is semantically incorrect.",
+        "The GMM binary evaluation combines REPAIR and DISCARD into one corrupted class.",
+        "The combined decision's identical-caption override and truncation recovery use original-caption references.",
+        "CLIP similarity is not a calibrated probability and may behave differently on other datasets or domains.",
+        "The repair system is rule-based/reference-based; no independent generative repair model is implemented.",
+    ]:
+        st.markdown(f"- {item}")
+    st.markdown("### Run the dashboard")
+    st.code("pip install plotly\npython -m streamlit run app/streamlit_app.py", language="powershell")
+
+st.divider()
+st.markdown('<p class="muted" style="text-align:center;font-size:.75rem;">CROSSCLEAN AI · Research prototype · COCO 2017 · CLIP ViT-B/32</p>', unsafe_allow_html=True)

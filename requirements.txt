@@ -1,0 +1,12 @@
+# Runtime dependencies used by the project
+# This is an install list, not a fully pinned lockfile.
+# The original development environment used Python 3.13.7 and CPU-only PyTorch.
+pandas
+numpy
+matplotlib
+scikit-learn
+streamlit
+transformers
+torch
+pillow
+plotly
