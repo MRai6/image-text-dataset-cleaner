@@ -47,7 +47,7 @@ def prepare_deployment_images():
                     file.write(chunk)
 
     with zipfile.ZipFile(archive_path, "r") as archive:
-        archive.extractall(BASE)
+        archive.extractall(image_dir)
 
     archive_path.unlink(missing_ok=True)
 
