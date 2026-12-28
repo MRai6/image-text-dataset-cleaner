@@ -4,6 +4,9 @@ import pandas as pd
 import streamlit as st
 from PIL import Image
 import html
+import requests
+import zipfile
+
 
 try:
     import plotly.express as px
@@ -15,6 +18,40 @@ except ImportError:
 BASE = Path(__file__).resolve().parent.parent
 DATA = BASE / "data" / "processed"
 RESULTS = BASE / "results"
+
+IMAGE_ARCHIVE_URL = (
+    "https://github.com/MRai6/image-text-dataset-cleaner/releases/download/"
+    "v1.0.0/deployment_images.zip"
+)
+
+@st.cache_resource(show_spinner="Loading dataset images...")
+def prepare_deployment_images():
+    image_dir = BASE / "deployment_images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+
+    if len(list(image_dir.glob("*.jpg"))) >= 1000:
+        return image_dir
+
+    archive_path = BASE / "deployment_images.zip"
+
+    with requests.get(
+        IMAGE_ARCHIVE_URL,
+        stream=True,
+        timeout=(20, 300)
+    ) as response:
+        response.raise_for_status()
+
+        with open(archive_path, "wb") as file:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    file.write(chunk)
+
+    with zipfile.ZipFile(archive_path, "r") as archive:
+        archive.extractall(BASE)
+
+    archive_path.unlink(missing_ok=True)
+
+    return image_dir
 MODEL_NAME = "openai/clip-vit-base-patch32"
 SWAP_THRESHOLD = 0.203557
 
@@ -216,12 +253,21 @@ def fmt(x):
 
 def image_path(row):
     raw = row.get("image_path", "")
+
     if pd.isna(raw):
         return None
+
+    # First, check the original path (works locally).
     p = Path(str(raw))
-    if not p.is_absolute():
-        p = BASE / p
-    return p if p.exists() else None
+    if p.exists():
+        return p
+
+    # On Streamlit Cloud, use the downloaded deployment images.
+    deployment_dir = prepare_deployment_images()
+    filename = p.name
+    fallback_path = deployment_dir / filename
+
+    return fallback_path if fallback_path.exists() else None
 
 def render_object_evidence_caption(caption, mention_details, supported_names):
     """Render caption text with annotation-supported / unsupported spans highlighted."""

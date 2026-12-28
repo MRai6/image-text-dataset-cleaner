@@ -10,3 +10,4 @@ transformers
 torch
 pillow
 plotly
+requests==2.34.2

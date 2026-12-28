@@ -38,3 +38,5 @@ data/raw/annotations/annotations/instances_train2017.json
 data/raw/annotations/annotations/person_keypoints_train2017.json
 data/raw/annotations/annotations/person_keypoints_val2017.json
 data/raw/annotations_trainval2017.zip
+deployment_images/
+deployment_images.zip
