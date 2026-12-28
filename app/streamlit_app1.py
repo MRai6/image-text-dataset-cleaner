@@ -78,6 +78,7 @@ div[role="radiogroup"] label{background:rgba(15,22,34,.8);border:1px solid var(-
 .step{border-left:2px solid var(--teal);padding:.1rem 0 .8rem .85rem;margin:.2rem 0}
 .diff-removed{color:#fda4af;background:rgba(251,113,133,.13);text-decoration:line-through;padding:2px 4px;border-radius:4px}
 .diff-added{color:#6ee7b7;background:rgba(52,211,153,.13);padding:2px 4px;border-radius:4px}
+.object-supported{color:#6ee7b7;background:rgba(52,211,153,.16);border:1px solid rgba(52,211,153,.35);padding:2px 5px;border-radius:5px;font-weight:600}.object-unsupported{color:#fcd34d;background:rgba(251,191,36,.13);border:1px solid rgba(251,191,36,.35);padding:2px 5px;border-radius:5px;font-weight:600}
 div[data-testid="stMetric"]{background:var(--card);border:1px solid var(--line);padding:13px 15px;border-radius:13px}
 div[data-testid="stMetricValue"]{font-family:'JetBrains Mono',monospace;color:#f8fbff}
 .stButton>button,.stDownloadButton>button{border-radius:10px;border:1px solid rgba(56,189,248,.3);background:linear-gradient(105deg,#0e7490,#0f766e);color:#fff;font-weight:700;min-height:2.65rem}
@@ -222,6 +223,38 @@ def image_path(row):
         p = BASE / p
     return p if p.exists() else None
 
+def render_object_evidence_caption(caption, mention_details, supported_names):
+    """Render caption text with annotation-supported / unsupported spans highlighted."""
+    caption = str(caption or "")
+    spans = []
+    for item in mention_details or []:
+        try:
+            start = int(item.get("start", -1))
+            end = int(item.get("end", -1))
+            if 0 <= start < end <= len(caption):
+                spans.append((start, end, str(item.get("object_name", "")), str(item.get("matched_text", caption[start:end]))))
+        except (TypeError, ValueError):
+            continue
+
+    spans.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+    parts = []
+    cursor = 0
+    for start, end, object_name, matched_text in spans:
+        if start < cursor:
+            continue
+        parts.append(html.escape(caption[cursor:start]))
+        # The object name is supported only when the caller marks it in the detail record.
+        css_class = "object-supported" if object_name in supported_names else "object-unsupported"
+        label = "annotation-supported" if css_class == "object-supported" else "potentially-unsupported"
+        parts.append(
+            f'<span class="{css_class}" title="{label}: {html.escape(object_name)}">'
+            f'{html.escape(caption[start:end])}</span>'
+        )
+        cursor = end
+    parts.append(html.escape(caption[cursor:]))
+    return "".join(parts)
+
+
 def explain(row):
     original = str(row.get("original_caption", "")).strip()
     noisy = str(row.get("noisy_caption", "")).strip()
@@ -244,45 +277,48 @@ def explain(row):
         return "REPAIR", "GMM classified the caption as REPAIR."
     return "KEEP", "No higher-priority rule fired; GMM decision is KEEP."
 
-navigation_groups = {
-    "Overview & Analytics": ["Overview", "Dataset Explorer", "Dataset Investigation"],
-    "Interactive Labs": ["Caption Comparison Lab", "Decision Simulator", "Caption Repair Playground", "Object Verification Lab"],
-    "Evaluation & Benchmarks": ["Upload & Evaluate", "Model Performance", "Experiment Playground"],
-    "Methodology": ["Methodology"],
-}
-domain_options = list(navigation_groups.keys())
-page_to_domain = {p: d for d, pages in navigation_groups.items() for p in pages}
+# Simplified navigation: one main destination per workspace; secondary tools open on demand.
+def _go_to(domain_name, page_name):
+    st.session_state["active_workspace_domain"] = domain_name
+    st.session_state["active_workspace_page"] = page_name
+
+main_domains = ["Interactive Labs", "Evaluation & Benchmarks"]
+active_domain = st.session_state.get("active_workspace_domain", "Interactive Labs")
+active_page = st.session_state.get("active_workspace_page", "Caption Comparison Lab")
+
 st.markdown('<div class="top-shell">', unsafe_allow_html=True)
-brand_col, domain_col, status_col = st.columns([1.05, 2.8, 1.55], vertical_alignment="center")
+brand_col, nav_col, status_col = st.columns([1.05, 2.8, 1.55], vertical_alignment="center")
 with brand_col:
     st.markdown('<div class="brand">CROSSCLEAN<span> AI</span></div><div class="brand-sub">IMAGE–TEXT QUALITY SYSTEM</div>', unsafe_allow_html=True)
-with domain_col:
+with nav_col:
     st.markdown('<div class="domain-label">WORKSPACE</div>', unsafe_allow_html=True)
-    if hasattr(st, "segmented_control"):
-        domain = st.segmented_control("Workspace domain", domain_options,
-            default=st.session_state.get("top_domain", domain_options[0]),
-            key="top_domain", label_visibility="collapsed")
-    else:
-        domain = st.radio("Workspace domain", domain_options,
-            index=domain_options.index(st.session_state.get("top_domain", domain_options[0])),
-            key="top_domain", horizontal=True, label_visibility="collapsed")
+    n1, n2, n3 = st.columns([1, 1.25, .7])
+    with n1:
+        if st.button("Interactive Labs", use_container_width=True, type="primary" if active_domain == "Interactive Labs" else "secondary"):
+            _go_to("Interactive Labs", "Caption Comparison Lab")
+            st.rerun()
+    with n2:
+        if st.button("Evaluation & Benchmarks", use_container_width=True, type="primary" if active_domain == "Evaluation & Benchmarks" else "secondary"):
+            _go_to("Evaluation & Benchmarks", "Upload & Evaluate")
+            st.rerun()
+    with n3:
+        if st.button("Overview", use_container_width=True, type="secondary"):
+            _go_to("Overview & Analytics", "Overview")
+            st.rerun()
 with status_col:
     st.markdown('<div class="top-meta"><span class="top-pill model">● CLIP ViT-B/32 · CPU</span><span class="top-pill dataset">● COCO 2017</span></div>', unsafe_allow_html=True)
-if not domain:
-    domain = domain_options[0]
-subpages = navigation_groups[domain]
-current_page = st.session_state.get("active_workspace_page")
-if current_page not in subpages:
-    current_page = subpages[0]
-st.markdown(f'<div class="domain-label">{html.escape(domain.upper())} / SELECT VIEW</div>', unsafe_allow_html=True)
-if hasattr(st, "segmented_control"):
-    page = st.segmented_control("Workspace view", subpages, default=current_page,
-        key=f"subnav_{domain}", label_visibility="collapsed")
+
+active_domain = st.session_state.get("active_workspace_domain", "Interactive Labs")
+page = st.session_state.get("active_workspace_page", "Caption Comparison Lab")
+if active_domain == "Interactive Labs":
+    page = page if page in ["Caption Comparison Lab", "Decision Simulator", "Caption Repair Playground", "Object Verification Lab"] else "Caption Comparison Lab"
+    domain = "Interactive Labs"
+elif active_domain == "Evaluation & Benchmarks":
+    page = page if page in ["Upload & Evaluate", "Model Performance", "Experiment Playground"] else "Upload & Evaluate"
+    domain = "Evaluation & Benchmarks"
 else:
-    page = st.radio("Workspace view", subpages, index=subpages.index(current_page),
-        key=f"subnav_{domain}", horizontal=True, label_visibility="collapsed")
-if not page:
-    page = current_page
+    page = page if page in ["Overview", "Dataset Investigation"] else "Overview"
+    domain = "Overview & Analytics"
 st.session_state["active_workspace_page"] = page
 st.markdown('</div>', unsafe_allow_html=True)
 st.markdown(
@@ -293,6 +329,9 @@ st.markdown(
 )
 
 if page == "Overview":
+    if st.button("Open Dataset Investigation", use_container_width=False):
+        _go_to("Overview & Analytics", "Dataset Investigation")
+        st.rerun()
     header("01 / SYSTEM OVERVIEW", "Cleaning noisy image–text pairs",
            "A modular pipeline for detecting suspicious captions, assigning cleaning actions, and inspecting the evidence behind each decision.")
     n = len(df)
@@ -357,58 +396,17 @@ if page == "Overview":
     c.metric("GMM test ROC-AUC", "83.02%")
     st.info("These results come from a controlled synthetic-corruption experiment. They do not establish general performance on arbitrary web-scale captions.")
 
-elif page == "Dataset Explorer":
-    header("02 / INSPECTION WORKSPACE", "Dataset Explorer",
-           "Filter experimental pairs and inspect the image, captions, model signals, and final cleaning recommendation.")
-    filtered = df.copy()
-    cols = st.columns(4)
-    split = cols[0].selectbox("Split", ["All"] + sorted(df.split.dropna().astype(str).unique()) if "split" in df else ["All"])
-    gmm = cols[1].selectbox("GMM decision", ["All"] + sorted(df.filter_decision.dropna().astype(str).unique()) if "filter_decision" in df else ["All"])
-    corruption = cols[2].selectbox("Corruption type", ["All"] + sorted(df.corruption_type.dropna().astype(str).unique()) if "corruption_type" in df else ["All"])
-    image_query = cols[3].text_input("Image ID", placeholder="Optional")
-    if split != "All": filtered = filtered[filtered.split.astype(str) == split]
-    if gmm != "All": filtered = filtered[filtered.filter_decision.astype(str) == gmm]
-    if corruption != "All": filtered = filtered[filtered.corruption_type.astype(str) == corruption]
-    if image_query.strip(): filtered = filtered[filtered.image_id.astype(str).str.contains(image_query.strip(), na=False)]
-    st.caption(f"{len(filtered):,} matching pairs")
-    if filtered.empty:
-        st.warning("No rows match these filters.")
-    else:
-        shown = [x for x in ["image_id", "caption_id", "split", "corruption_type", "filter_decision", "original_clip_score", "noisy_clip_score"] if x in filtered]
-        st.dataframe(filtered[shown].head(500), use_container_width=True, hide_index=True)
-        indices = filtered.index.tolist()
-        selected = st.selectbox("Inspect a pair", indices, format_func=lambda i: f"Image {filtered.loc[i,'image_id']} · Caption {filtered.loc[i,'caption_id']} · {filtered.loc[i,'corruption_type']} · {filtered.loc[i,'filter_decision']}")
-        row = filtered.loc[selected]
-        left, right = st.columns([1, 1.1])
-        with left:
-            p = image_path(row)
-            if p: st.image(str(p), caption=f"Image ID {row.get('image_id')}", use_container_width=True)
-            else: st.warning("Image file not found at the recorded path.")
-        with right:
-            st.markdown("### Original caption")
-            st.markdown(f'<div class="panel">{row.get("original_caption","—")}</div>', unsafe_allow_html=True)
-            st.markdown("### Noisy caption")
-            st.markdown(f'<div class="panel">{row.get("noisy_caption","—")}</div>', unsafe_allow_html=True)
-            a, b, c = st.columns(3)
-            a.metric("Original CLIP", fmt(pd.to_numeric(row.get("original_clip_score"), errors="coerce")))
-            b.metric("Noisy CLIP", fmt(pd.to_numeric(row.get("noisy_clip_score"), errors="coerce")))
-            c.metric("GMM", str(row.get("filter_decision", "—")))
-            similarity_gauge(pd.to_numeric(row.get("noisy_clip_score"), errors="coerce"), "Noisy caption similarity")
-            decision, reason = explain(row)
-            st.markdown("### Combined decision")
-            decision_badge(decision)
-            st.write(reason)
-            if str(row.get("corruption_type", "")).lower() == "truncation":
-                st.info("Truncation recovery uses the known original caption as a reference.")
-            if str(row.get("corruption_type", "")).lower() == "swap":
-                st.warning("A synthetic swap label is not proof that an arbitrary caption is hallucinated.")
-        st.markdown("### Row metadata")
-        meta = {k: row.get(v) for k, v in {"Image ID":"image_id", "Caption ID":"caption_id", "Split":"split", "Corruption type":"corruption_type", "Donor image ID":"donor_image_id", "True corrupted":"is_corrupted", "Predicted corrupted":"predicted_corrupted"}.items()}
-        st.dataframe(pd.DataFrame(meta.items(), columns=["Field", "Value"]), use_container_width=True, hide_index=True)
-
 elif page == "Caption Comparison Lab":
-    header("03 / INTERACTIVE WORKBENCH", "Caption Comparison Lab",
-           "Compare several candidate captions against one image. CLIP ranks their image–text similarity so you can investigate relative alignment.")
+    header("01 / IMAGE–TEXT WORKBENCH", "Caption Comparison Lab",
+           "Upload one image, enter candidate captions, and compare their CLIP alignment.")
+    st.markdown("**More tools** · Open a tool only when you need it.")
+    tool_cols = st.columns(3)
+    for col, label, target in zip(tool_cols, ["Decision Simulator", "Caption Repair", "Object Verification"], ["Decision Simulator", "Caption Repair Playground", "Object Verification Lab"]):
+        with col:
+            if st.button(label, use_container_width=True):
+                _go_to("Interactive Labs", target)
+                st.rerun()
+    st.caption("• Compare candidate captions  • Simulate KEEP / REPAIR / DISCARD  • Inspect repair and object evidence")
     left, right = st.columns([1, 1.15])
     with left:
         uploaded_lab = st.file_uploader("Upload an image for comparison", type=["png", "jpg", "jpeg", "webp"], key="lab_image")
@@ -890,10 +888,57 @@ elif page == "Object Verification Lab":
                 mentioned = result.get("mentioned_objects", []) or []
                 annotated = result.get("annotated_objects", []) or []
 
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Objects mentioned", len(mentioned))
-                m2.metric("Supported mentions", len(supported))
+                mention_details = result.get("mention_details", []) or []
+                supported_mentions = result.get("supported_mentions", []) or []
+                unsupported_mentions = result.get("unsupported_mentions", []) or []
+                unsupported_rate = result.get("unsupported_mention_rate")
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Object categories mentioned", len(mentioned))
+                m2.metric("Supported categories", len(supported))
                 m3.metric("Potentially unsupported", len(unsupported))
+                m4.metric(
+                    "Unsupported mention rate",
+                    "N/A" if unsupported_rate is None else f"{float(unsupported_rate):.1%}",
+                )
+
+                if mention_details:
+                    st.markdown("### Caption evidence")
+                    supported_names = {str(item.get("object_name", "")) for item in supported_mentions}
+                    # Support is category-level; all occurrences of a supported category share that evidence label.
+                    supported_names = set(map(str, supported))
+                    highlighted = render_object_evidence_caption(
+                        object_result["caption"], mention_details, supported_names
+                    )
+                    st.markdown(
+                        '<div class="panel" style="line-height:2.1">' + highlighted + '</div>',
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown(
+                        '<span class="object-supported">Supported by available COCO annotations</span> '
+                        '<span class="object-unsupported">Not found in available COCO annotations</span>',
+                        unsafe_allow_html=True,
+                    )
+                    detail_rows = []
+                    for item in mention_details:
+                        name = str(item.get("object_name", ""))
+                        detail_rows.append({
+                            "Mention": item.get("matched_text", ""),
+                            "COCO category": name,
+                            "Evidence": "Supported" if name in supported_names else "Potentially unsupported",
+                            "Character span": f"{item.get('start', '')}:{item.get('end', '')}",
+                        })
+                    st.dataframe(pd.DataFrame(detail_rows), use_container_width=True, hide_index=True)
+                elif result.get("annotation_available"):
+                    st.info("No recognized COCO-category object mentions were found in this caption.")
+
+                if unsupported_rate is not None:
+                    st.caption(
+                        "Unsupported mention rate = potentially unsupported object-mention occurrences / all recognized object-mention occurrences. "
+                        "This is a COCO annotation-based, CHAIR-inspired diagnostic; it is not the official CHAIR metric."
+                    )
+                else:
+                    st.caption("Unsupported mention rate is unavailable because annotations or recognized object mentions are missing.")
 
                 supported_col, unsupported_col = st.columns(2)
                 with supported_col:
@@ -941,130 +986,143 @@ elif page == "Object Verification Lab":
                 )
 
 elif page == "Dataset Investigation":
+    if st.button("Back to System Overview", use_container_width=False):
+        _go_to("Overview & Analytics", "Overview")
+        st.rerun()
     header(
-        "07 / INTERACTIVE ANALYTICS",
+        "DATASET SUMMARY",
         "Dataset Investigation",
-        "Explore how CLIP similarity behaves across corruption types, splits and GMM decisions. Filter the data and inspect individual records.",
+        "A concise snapshot of the experimental dataset.",
     )
-    analysis_df = df.copy()
-    if "noisy_clip_score" not in analysis_df:
-        st.error("The dataset does not contain noisy_clip_score.")
-    else:
-        analysis_df["noisy_clip_score"] = pd.to_numeric(analysis_df["noisy_clip_score"], errors="coerce")
-        filters = st.columns(3)
-        split_filter = filters[0].selectbox(
-            "Data split",
-            ["All"] + sorted(analysis_df["split"].dropna().astype(str).unique().tolist()),
-            key="invest_split",
-        )
-        corruption_filter = filters[1].selectbox(
-            "Corruption type",
-            ["All"] + sorted(analysis_df["corruption_type"].dropna().astype(str).unique().tolist()),
-            key="invest_corruption",
-        )
-        gmm_filter = filters[2].selectbox(
-            "GMM action",
-            ["All"] + sorted(analysis_df["filter_decision"].dropna().astype(str).unique().tolist()),
-            key="invest_gmm",
-        )
-        if split_filter != "All":
-            analysis_df = analysis_df[analysis_df["split"].astype(str) == split_filter]
-        if corruption_filter != "All":
-            analysis_df = analysis_df[analysis_df["corruption_type"].astype(str) == corruption_filter]
-        if gmm_filter != "All":
-            analysis_df = analysis_df[analysis_df["filter_decision"].astype(str) == gmm_filter]
-        analysis_df = analysis_df.dropna(subset=["noisy_clip_score"])
-
-        st.caption(f"{len(analysis_df):,} rows match the selected filters.")
-        if not analysis_df.empty:
-            threshold = st.slider(
-                "Highlight scores at or below this threshold",
-                min_value=0.0,
-                max_value=1.0,
-                value=float(SWAP_THRESHOLD),
-                step=0.005,
-                key="invest_threshold",
-                help="This is an exploratory visual threshold. It does not alter saved predictions.",
-            )
-            analysis_df["threshold_group"] = np.where(
-                analysis_df["noisy_clip_score"] <= threshold,
-                f"At/below {threshold:.3f}",
-                f"Above {threshold:.3f}",
-            )
-            k1, k2, k3 = st.columns(3)
-            k1.metric("Mean noisy CLIP", f"{analysis_df['noisy_clip_score'].mean():.4f}")
-            k2.metric("Median noisy CLIP", f"{analysis_df['noisy_clip_score'].median():.4f}")
-            k3.metric("At/below threshold", f"{(analysis_df['noisy_clip_score'] <= threshold).sum():,}")
-
-            st.markdown("### Score distribution by corruption type")
-            if "corruption_type" in analysis_df:
-                chart_data = analysis_df.groupby("corruption_type")["noisy_clip_score"].agg(["mean", "median", "count"]).sort_values("mean")
-                chart_long = chart_data.reset_index().melt(id_vars="corruption_type", value_vars=["mean", "median"], var_name="Statistic", value_name="CLIP score")
-                if PLOTLY_AVAILABLE:
-                    fig = px.bar(
-                        chart_long, x="CLIP score", y="corruption_type", color="Statistic",
-                        barmode="group", orientation="h",
-                        color_discrete_map={"mean": "#38bdf8", "median": "#2dd4bf"},
-                        hover_data={"CLIP score": ":.4f", "corruption_type": True, "Statistic": True},
-                    )
-                    fig.update_traces(marker_line_width=0)
-                    st.plotly_chart(plotly_layout(fig, 330), use_container_width=True, config={"displayModeBar": False})
-                else:
-                    st.info("Install Plotly to enable interactive score distribution charts.")
-                    st.dataframe(chart_data, use_container_width=True)
-                st.dataframe(
-                    chart_data.rename(columns={"mean": "Mean score", "median": "Median score", "count": "Pairs"}),
-                    use_container_width=True,
-                )
-
-            st.markdown("### Inspect individual score records")
-            table_cols = [
-                c for c in [
-                    "image_id", "caption_id", "split", "corruption_type",
-                    "filter_decision", "noisy_clip_score", "original_clip_score",
-                    "noisy_caption",
-                ] if c in analysis_df.columns
-            ]
-            st.dataframe(
-                analysis_df[table_cols].sort_values("noisy_clip_score").head(300),
-                use_container_width=True,
-                hide_index=True,
-            )
-            inspect_indices = analysis_df.index.tolist()
-            chosen_idx = st.selectbox(
-                "Open a record",
-                inspect_indices,
-                format_func=lambda i: (
-                    f"Image {analysis_df.loc[i, 'image_id']} · "
-                    f"Caption {analysis_df.loc[i, 'caption_id']} · "
-                    f"score {analysis_df.loc[i, 'noisy_clip_score']:.3f}"
-                ),
-                key="invest_record",
-            )
-            chosen = analysis_df.loc[chosen_idx]
-            a, b = st.columns([1, 1.2])
-            with a:
-                p = image_path(chosen)
-                if p:
-                    st.image(str(p), use_container_width=True)
-                else:
-                    st.warning("Image path is unavailable.")
-            with b:
-                st.metric("Noisy CLIP score", f"{chosen['noisy_clip_score']:.4f}")
-                st.write("**Original:**", chosen.get("original_caption", "—"))
-                st.write("**Noisy:**", chosen.get("noisy_caption", "—"))
-                st.write("**Corruption:**", chosen.get("corruption_type", "—"))
-                st.write("**GMM action:**", chosen.get("filter_decision", "—"))
-
-            st.download_button(
-                "Download filtered investigation data",
-                analysis_df.to_csv(index=False).encode("utf-8"),
-                file_name="crossclean_dataset_investigation.csv",
-                mime="text/csv",
-            )
+    total_pairs = len(df)
+    total_images = df["image_id"].nunique() if "image_id" in df else 0
+    clean_count = int((df["is_corrupted"] == 0).sum()) if "is_corrupted" in df else 3502
+    corrupt_count = int((df["is_corrupted"] == 1).sum()) if "is_corrupted" in df else 1500
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Caption pairs", f"{total_pairs:,}")
+    k2.metric("Images", f"{total_images:,}")
+    k3.metric("Clean", f"{clean_count:,}")
+    k4.metric("Synthetic corruptions", f"{corrupt_count:,}")
+    st.markdown("**Dataset notes**  • COCO 2017 validation subset  • Split by image ID  • 1,500 synthetic corruptions")
+    with st.expander("Explore score distributions and filters"):
+        analysis_df = df.copy()
+        if "noisy_clip_score" not in analysis_df:
+            st.error("The dataset does not contain noisy_clip_score.")
         else:
-            st.info("No records match these filters.")
+            analysis_df["noisy_clip_score"] = pd.to_numeric(analysis_df["noisy_clip_score"], errors="coerce")
+            filters = st.columns(3)
+            split_filter = filters[0].selectbox(
+                "Data split",
+                ["All"] + sorted(analysis_df["split"].dropna().astype(str).unique().tolist()),
+                key="invest_split",
+            )
+            corruption_filter = filters[1].selectbox(
+                "Corruption type",
+                ["All"] + sorted(analysis_df["corruption_type"].dropna().astype(str).unique().tolist()),
+                key="invest_corruption",
+            )
+            gmm_filter = filters[2].selectbox(
+                "GMM action",
+                ["All"] + sorted(analysis_df["filter_decision"].dropna().astype(str).unique().tolist()),
+                key="invest_gmm",
+            )
+            if split_filter != "All":
+                analysis_df = analysis_df[analysis_df["split"].astype(str) == split_filter]
+            if corruption_filter != "All":
+                analysis_df = analysis_df[analysis_df["corruption_type"].astype(str) == corruption_filter]
+            if gmm_filter != "All":
+                analysis_df = analysis_df[analysis_df["filter_decision"].astype(str) == gmm_filter]
+            analysis_df = analysis_df.dropna(subset=["noisy_clip_score"])
 
+            st.caption(f"{len(analysis_df):,} rows match the selected filters.")
+            if not analysis_df.empty:
+                threshold = st.slider(
+                    "Highlight scores at or below this threshold",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=float(SWAP_THRESHOLD),
+                    step=0.005,
+                    key="invest_threshold",
+                    help="This is an exploratory visual threshold. It does not alter saved predictions.",
+                )
+                analysis_df["threshold_group"] = np.where(
+                    analysis_df["noisy_clip_score"] <= threshold,
+                    f"At/below {threshold:.3f}",
+                    f"Above {threshold:.3f}",
+                )
+                k1, k2, k3 = st.columns(3)
+                k1.metric("Mean noisy CLIP", f"{analysis_df['noisy_clip_score'].mean():.4f}")
+                k2.metric("Median noisy CLIP", f"{analysis_df['noisy_clip_score'].median():.4f}")
+                k3.metric("At/below threshold", f"{(analysis_df['noisy_clip_score'] <= threshold).sum():,}")
+
+                st.markdown("### Score distribution by corruption type")
+                if "corruption_type" in analysis_df:
+                    chart_data = analysis_df.groupby("corruption_type")["noisy_clip_score"].agg(["mean", "median", "count"]).sort_values("mean")
+                    chart_long = chart_data.reset_index().melt(id_vars="corruption_type", value_vars=["mean", "median"], var_name="Statistic", value_name="CLIP score")
+                    if PLOTLY_AVAILABLE:
+                        fig = px.bar(
+                            chart_long, x="CLIP score", y="corruption_type", color="Statistic",
+                            barmode="group", orientation="h",
+                            color_discrete_map={"mean": "#38bdf8", "median": "#2dd4bf"},
+                            hover_data={"CLIP score": ":.4f", "corruption_type": True, "Statistic": True},
+                        )
+                        fig.update_traces(marker_line_width=0)
+                        st.plotly_chart(plotly_layout(fig, 330), use_container_width=True, config={"displayModeBar": False})
+                    else:
+                        st.info("Install Plotly to enable interactive score distribution charts.")
+                        st.dataframe(chart_data, use_container_width=True)
+                    st.dataframe(
+                        chart_data.rename(columns={"mean": "Mean score", "median": "Median score", "count": "Pairs"}),
+                        use_container_width=True,
+                    )
+
+                st.markdown("### Inspect individual score records")
+                table_cols = [
+                    c for c in [
+                        "image_id", "caption_id", "split", "corruption_type",
+                        "filter_decision", "noisy_clip_score", "original_clip_score",
+                        "noisy_caption",
+                    ] if c in analysis_df.columns
+                ]
+                st.dataframe(
+                    analysis_df[table_cols].sort_values("noisy_clip_score").head(300),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                inspect_indices = analysis_df.index.tolist()
+                chosen_idx = st.selectbox(
+                    "Open a record",
+                    inspect_indices,
+                    format_func=lambda i: (
+                        f"Image {analysis_df.loc[i, 'image_id']} · "
+                        f"Caption {analysis_df.loc[i, 'caption_id']} · "
+                        f"score {analysis_df.loc[i, 'noisy_clip_score']:.3f}"
+                    ),
+                    key="invest_record",
+                )
+                chosen = analysis_df.loc[chosen_idx]
+                a, b = st.columns([1, 1.2])
+                with a:
+                    p = image_path(chosen)
+                    if p:
+                        st.image(str(p), use_container_width=True)
+                    else:
+                        st.warning("Image path is unavailable.")
+                with b:
+                    st.metric("Noisy CLIP score", f"{chosen['noisy_clip_score']:.4f}")
+                    st.write("**Original:**", chosen.get("original_caption", "—"))
+                    st.write("**Noisy:**", chosen.get("noisy_caption", "—"))
+                    st.write("**Corruption:**", chosen.get("corruption_type", "—"))
+                    st.write("**GMM action:**", chosen.get("filter_decision", "—"))
+
+                st.download_button(
+                    "Download filtered investigation data",
+                    analysis_df.to_csv(index=False).encode("utf-8"),
+                    file_name="crossclean_dataset_investigation.csv",
+                    mime="text/csv",
+                )
+            else:
+                st.info("No records match these filters.")
 elif page == "Experiment Playground":
     header(
         "08 / INTERACTIVE EXPERIMENTS",
@@ -1146,12 +1204,23 @@ elif page == "Experiment Playground":
             st.warning("No valid rows are available in this split.")
 
 elif page == "Upload & Evaluate":
-    header("03 / INTERACTIVE EVALUATION", "Test an image against a caption",
-           "Upload an image and enter a caption. Local CLIP calculates image–text similarity; it does not generate captions.")
-    st.markdown('<div class="panel"><b>How to read the result</b><br><span class="muted">A higher cosine similarity indicates stronger alignment in CLIP embedding space. It is not a calibrated confidence score, truth probability, or proof that every object is present.</span></div>', unsafe_allow_html=True)
+    header("01 / EVALUATION", "Upload & Evaluate",
+           "Check how well one caption aligns with one image.")
+    st.markdown("**Steps**  • Upload an image  • Enter its caption  • Select Evaluate")
+    more_cols = st.columns(2)
+    with more_cols[0]:
+        if st.button("Model Performance", use_container_width=True):
+            _go_to("Evaluation & Benchmarks", "Model Performance")
+            st.rerun()
+    with more_cols[1]:
+        if st.button("Experiment Playground", use_container_width=True):
+            _go_to("Evaluation & Benchmarks", "Experiment Playground")
+            st.rerun()
+    st.caption("These pages contain the reported benchmark metrics and threshold experiments.")
+    st.markdown('<div class="panel"><b>Result guide</b><br><span class="muted">Higher cosine similarity means stronger CLIP alignment. It is not a confidence score or proof of factual correctness.</span></div>', unsafe_allow_html=True)
     l, r = st.columns(2)
     with l:
-        upload = st.file_uploader("Choose an image", type=["png", "jpg", "jpeg", "webp"])
+        upload = st.file_uploader("1. Upload image", type=["png", "jpg", "jpeg", "webp"], help="PNG, JPG or WEBP")
         preview = None
         if upload:
             try:
@@ -1160,8 +1229,8 @@ elif page == "Upload & Evaluate":
             except Exception as e:
                 st.error(f"Could not open image: {e}")
     with r:
-        caption = st.text_area("Enter a caption", placeholder="A brown dog running across a grassy field...", height=150)
-        run = st.button("Evaluate image–caption match", type="primary", use_container_width=True, disabled=(preview is None or not caption.strip()))
+        caption = st.text_area("2. Enter caption", placeholder="A brown dog running across a grassy field...", height=150)
+        run = st.button("3. Evaluate match", type="primary", use_container_width=True, disabled=(preview is None or not caption.strip()))
     if run and preview is not None and caption.strip():
         try:
             import torch
@@ -1228,36 +1297,6 @@ elif page == "Model Performance":
     st.divider()
     st.markdown("### GMM component means")
     st.dataframe(pd.DataFrame({"Decision":["DISCARD","REPAIR","KEEP"],"Mean CLIP score":[0.1536,0.2791,0.3203]}), use_container_width=True, hide_index=True)
-
-elif page == "Methodology":
-    header("05 / TECHNICAL NOTES", "Methodology & limitations",
-           "What each module does, what evidence it uses, and what its output can—and cannot—claim.")
-    with st.expander("1. CLIP similarity scoring", expanded=True):
-        st.write("Uses openai/clip-vit-base-patch32. Image and text features are normalized and compared using a dot product (cosine similarity for normalized vectors). A low score indicates weaker alignment, not proof that a caption is false.")
-    with st.expander("2. GMM filtering"):
-        st.write("The GMM is fitted on training-split CLIP scores. Components are ordered by mean score: lowest DISCARD, middle REPAIR, highest KEEP. Validation and test splits are used for evaluation.")
-    with st.expander("3. Rule-based text anomaly detection"):
-        st.write("Regular expressions identify known promotional/irrelevant patterns. Truncation detection compares noisy text with its original reference, with a fallback for obvious incomplete endings. This is not a trained ML classifier.")
-    with st.expander("4. Combined decision layer"):
-        st.write(f"Priority: identical-caption override → CLIP potential-swap threshold (≤ {SWAP_THRESHOLD}) → textual anomaly → GMM decision → default KEEP. The identical-caption override is oracle-assisted.")
-    with st.expander("5. Caption repair"):
-        st.write("Removes known junk phrases and restores a truncated caption from its original reference when the noisy caption is a prefix. It does not generate a new caption or semantically reconstruct a swapped caption.")
-    with st.expander("6. Object-level verification"):
-        st.write("COCO labels are compared with recognized object mentions. An object not found in the available annotation list is a potential unsupported mention, not a confirmed hallucination. Omission checks compare original and noisy captions; they do not independently inspect the image.")
-    st.divider()
-    st.markdown("### Experimental limitations")
-    for item in [
-        "The evaluation uses a selected COCO 2017 subset and deliberately introduced synthetic corruptions.",
-        "COCO annotations cover 80 object categories; missing annotations do not prove an object is absent.",
-        "A synthetic corruption label describes how a caption was modified, not necessarily whether the result is semantically incorrect.",
-        "The GMM binary evaluation combines REPAIR and DISCARD into one corrupted class.",
-        "The combined decision's identical-caption override and truncation recovery use original-caption references.",
-        "CLIP similarity is not a calibrated probability and may behave differently on other datasets or domains.",
-        "The repair system is rule-based/reference-based; no independent generative repair model is implemented.",
-    ]:
-        st.markdown(f"- {item}")
-    st.markdown("### Run the dashboard")
-    st.code("pip install plotly\npython -m streamlit run app/streamlit_app.py", language="powershell")
 
 st.divider()
 st.markdown('<p class="muted" style="text-align:center;font-size:.75rem;">CROSSCLEAN AI · Research prototype · COCO 2017 · CLIP ViT-B/32</p>', unsafe_allow_html=True)

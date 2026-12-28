@@ -6,7 +6,6 @@ import pandas as pd
 OBJECTS_PATH = "data/processed/coco_objects.csv"
 
 
-# Map common alternative names to COCO category names.
 OBJECT_ALIASES = {
     "plane": "airplane",
     "aeroplane": "airplane",
@@ -26,21 +25,24 @@ def normalize_text(text):
     return " ".join(text.split())
 
 
-def contains_object(caption, object_name):
-    """Check whether an object or its known aliases occur in a caption."""
-
-    caption = normalize_text(caption)
+def get_object_terms(object_name):
+    """Return canonical name and aliases for a COCO category."""
     object_name = normalize_text(object_name)
 
     aliases = [
         alias
         for alias, canonical in OBJECT_ALIASES.items()
-        if canonical == object_name
+        if normalize_text(canonical) == object_name
     ]
 
-    terms = [object_name] + aliases
+    return [object_name] + aliases
 
-    for term in terms:
+
+def contains_object(caption, object_name):
+    """Check whether an object or its known aliases occur in a caption."""
+    caption = normalize_text(caption)
+
+    for term in get_object_terms(object_name):
         pattern = r"\b" + re.escape(term) + r"(?:s|es)?\b"
 
         if re.search(pattern, caption):
@@ -50,17 +52,67 @@ def contains_object(caption, object_name):
 
 
 def extract_object_mentions(caption, all_categories):
-    """Extract recognized COCO object categories from a caption."""
-
+    """Extract unique recognized COCO object categories."""
     return [
         obj for obj in all_categories
         if contains_object(caption, obj)
     ]
 
 
+def extract_object_mentions_with_spans(caption, all_categories):
+    """
+    Extract object mentions with their original character positions.
+
+    Returns one entry per occurrence, allowing the dashboard to highlight
+    the exact phrase in the caption.
+    """
+    caption = str(caption or "")
+    candidates = []
+
+    for category in all_categories:
+        for term in get_object_terms(category):
+            pattern = (
+                r"(?<![a-zA-Z0-9])"
+                + re.escape(term)
+                + r"(?:s|es)?"
+                + r"(?![a-zA-Z0-9])"
+            )
+
+            for match in re.finditer(pattern, caption, flags=re.IGNORECASE):
+                candidates.append({
+                    "object_name": category,
+                    "matched_text": match.group(0),
+                    "start": match.start(),
+                    "end": match.end(),
+                })
+
+    # Prefer longer matches where phrases overlap.
+    candidates.sort(
+        key=lambda item: (
+            -(item["end"] - item["start"]),
+            item["start"]
+        )
+    )
+
+    selected = []
+
+    for candidate in candidates:
+        overlaps = any(
+            candidate["start"] < existing["end"]
+            and candidate["end"] > existing["start"]
+            for existing in selected
+        )
+
+        if not overlaps:
+            selected.append(candidate)
+
+    selected.sort(key=lambda item: item["start"])
+
+    return selected
+
+
 def load_object_annotations(path=OBJECTS_PATH):
     """Load COCO object annotations."""
-
     objects = pd.read_csv(path)
 
     required = {"image_id", "object_name"}
@@ -81,7 +133,9 @@ def load_object_annotations(path=OBJECTS_PATH):
     objects["image_id"] = objects["image_id"].astype(int)
 
     objects["object_name"] = (
-        objects["object_name"].astype(str).str.lower()
+        objects["object_name"]
+        .astype(str)
+        .map(normalize_text)
     )
 
     return objects
@@ -89,26 +143,34 @@ def load_object_annotations(path=OBJECTS_PATH):
 
 def verify_caption(image_id, caption, objects_df):
     """
-    Compare COCO object categories mentioned in a caption
-    with categories annotated for the selected image.
+    Compare caption object mentions with available COCO annotations.
 
-    Unsupported mentions are not confirmed hallucinations.
-    COCO annotations may be incomplete.
+    Annotation-supported mentions are not guaranteed to be visually correct.
+    Missing annotations do not prove that an object is absent.
     """
 
     image_id = int(image_id)
+    caption = str(caption or "")
 
-    image_objects = objects_df[
+    image_rows = objects_df[
         objects_df["image_id"] == image_id
-    ]["object_name"].unique().tolist()
+    ]
+
+    image_objects = sorted(
+        image_rows["object_name"].dropna().unique().tolist()
+    )
 
     all_categories = sorted(
         objects_df["object_name"].dropna().unique().tolist()
     )
 
-    mentioned_objects = extract_object_mentions(
+    mention_details = extract_object_mentions_with_spans(
         caption, all_categories
     )
+
+    mentioned_objects = list(dict.fromkeys(
+        item["object_name"] for item in mention_details
+    ))
 
     supported = [
         obj for obj in mentioned_objects
@@ -120,25 +182,58 @@ def verify_caption(image_id, caption, objects_df):
         if obj not in image_objects
     ]
 
-    if len(image_objects) == 0:
+    supported_mentions = [
+        item for item in mention_details
+        if item["object_name"] in image_objects
+    ]
+
+    unsupported_mentions = [
+        item for item in mention_details
+        if item["object_name"] not in image_objects
+    ]
+
+    annotation_available = len(image_objects) > 0
+    total_mentions = len(mention_details)
+    unsupported_count = len(unsupported_mentions)
+
+    if not annotation_available or total_mentions == 0:
         status = "NOT_ASSESSABLE"
-    elif len(mentioned_objects) == 0:
-        status = "NOT_ASSESSABLE"
-    elif len(unsupported) > 0:
+        unsupported_rate = None
+    elif unsupported_count > 0:
         status = "POTENTIALLY_UNSUPPORTED"
+        unsupported_rate = unsupported_count / total_mentions
     else:
         status = "SUPPORTED"
+        unsupported_rate = 0.0
 
     return {
         "image_id": image_id,
         "caption": caption,
+
         "annotated_objects": image_objects,
+
         "mentioned_objects": mentioned_objects,
         "supported_objects": supported,
         "unsupported_objects": unsupported,
-        "has_potential_hallucination": len(unsupported) > 0,
-        "annotation_available": len(image_objects) > 0,
-        "verification_status": status
+
+        "mention_details": mention_details,
+        "supported_mentions": supported_mentions,
+        "unsupported_mentions": unsupported_mentions,
+
+        "total_object_mentions": total_mentions,
+        "unsupported_object_mentions": unsupported_count,
+
+        "unsupported_mention_rate": unsupported_rate,
+
+        "has_potential_hallucination": unsupported_count > 0,
+        "annotation_available": annotation_available,
+        "verification_status": status,
+
+        "interpretation": (
+            "Object mentions absent from COCO annotations are potentially "
+            "unsupported, not confirmed hallucinations. COCO annotations "
+            "may be incomplete and cover only a limited category set."
+        )
     }
 
 
@@ -148,11 +243,10 @@ def detect_object_omissions(
     all_categories
 ):
     """
-    Detect recognized object categories present in the
-    original caption but missing from the noisy caption.
+    Detect recognized object categories present in the original caption
+    but missing from the noisy caption.
 
-    This is reference-assisted detection.
-    It does not independently establish visual omissions.
+    This is reference-assisted detection, not independent visual verification.
     """
 
     original_objects = extract_object_mentions(
@@ -180,10 +274,6 @@ def detect_object_omissions(
         )
     }
 
-
-# ==================================================
-# TEST THE MODULE
-# ==================================================
 
 if __name__ == "__main__":
 
@@ -213,7 +303,6 @@ if __name__ == "__main__":
         print(f"{key}: {value}")
 
     print("\nTesting airplane alias:")
-
     print(
         "Does 'plane' match 'airplane'?",
         contains_object(
